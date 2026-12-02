@@ -1,12 +1,19 @@
 #include "app.h"
 #include <wincodec.h>
 #include <shlwapi.h>
+#include <winhttp.h>
+#include <condition_variable>
 #include <unordered_map>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 namespace {
+
+constexpr size_t kMaxRemoteBytes = 24 * 1024 * 1024;
+constexpr UINT kMaxImageDim = 16384;
+constexpr uint64_t kMaxImagePixels = 64000000;
+constexpr int kMaxNetDownloads = 4;
 
 struct ImgEntry {
     ComPtr<ID2D1Bitmap> bmp;
@@ -40,6 +47,137 @@ std::vector<Decoded*>& done() {
 
 HWND g_notify = nullptr;
 
+bool isHttpUrl(const std::wstring& s) {
+    return _wcsnicmp(s.c_str(), L"https://", 8) == 0 ||
+           _wcsnicmp(s.c_str(), L"http://", 7) == 0;
+}
+
+struct NetSlot {
+    static std::mutex& lock() { static std::mutex m; return m; }
+    static std::condition_variable& cv() { static std::condition_variable c; return c; }
+    static int& active() { static int n = 0; return n; }
+
+    NetSlot() {
+        std::unique_lock<std::mutex> g(lock());
+        cv().wait(g, [] { return active() < kMaxNetDownloads; });
+        ++active();
+    }
+    ~NetSlot() {
+        {
+            std::lock_guard<std::mutex> g(lock());
+            --active();
+        }
+        cv().notify_one();
+    }
+};
+
+bool fetchOnce(const std::wstring& url, std::vector<BYTE>& out) {
+    std::wstring cleanUrl = url;
+    size_t hash = cleanUrl.find(L'#');
+    if (hash != std::wstring::npos) cleanUrl.resize(hash);
+
+    URL_COMPONENTS uc = {};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = L"";
+    wchar_t path[4096] = L"";
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 4096;
+    if (!WinHttpCrackUrl(cleanUrl.c_str(), (DWORD)cleanUrl.size(), 0, &uc) || !uc.dwHostNameLength)
+        return false;
+
+    const wchar_t* ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+    HINTERNET session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (!session) return false;
+
+    WinHttpSetTimeouts(session, 6000, 10000, 10000, 20000);
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+
+    bool ok = false;
+    HINTERNET connect = WinHttpConnect(session, host, uc.nPort, 0);
+    if (connect) {
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        const wchar_t* reqPath = uc.dwUrlPathLength ? path : L"/";
+        HINTERNET request = WinHttpOpenRequest(connect, L"GET", reqPath, nullptr,
+                                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (request) {
+            // Prefer formats supported natively by Windows WIC (avoid AVIF negotiation)
+            WinHttpAddRequestHeaders(request, L"Accept: image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8\r\n",
+                                     (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+            if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(request, nullptr)) {
+                DWORD status = 0, sz = sizeof(status);
+                if (WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX) &&
+                    status >= 200 && status < 300) {
+                    out.clear();
+                    for (;;) {
+                        DWORD avail = 0;
+                        if (!WinHttpQueryDataAvailable(request, &avail)) break;
+                        if (avail == 0) { ok = !out.empty(); break; }
+                        if (out.size() + avail > kMaxRemoteBytes) { out.clear(); break; }
+                        size_t offset = out.size();
+                        out.resize(offset + avail);
+                        DWORD read = 0;
+                        if (!WinHttpReadData(request, out.data() + offset, avail, &read)) {
+                            out.clear();
+                            break;
+                        }
+                        out.resize(offset + read);
+                        if (read == 0) { ok = !out.empty(); break; }
+                    }
+                }
+            }
+            WinHttpCloseHandle(request);
+        }
+        WinHttpCloseHandle(connect);
+    }
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+bool downloadRemoteImage(const std::wstring& url, std::vector<BYTE>& out) {
+    NetSlot slot;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (fetchOnce(url, out)) return true;
+        out.clear();
+    }
+    return false;
+}
+
+void decodeFromDecoder(IWICImagingFactory* factory, IWICBitmapDecoder* dec, Decoded* out) {
+    IWICBitmapFrameDecode* frame = nullptr;
+    if (FAILED(dec->GetFrame(0, &frame))) return;
+    IWICFormatConverter* conv = nullptr;
+    if (SUCCEEDED(factory->CreateFormatConverter(&conv)) &&
+        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
+                                   WICBitmapDitherTypeNone, nullptr, 0.0,
+                                   WICBitmapPaletteTypeCustom))) {
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(conv->GetSize(&w, &h)) && w && h &&
+            w <= kMaxImageDim && h <= kMaxImageDim && (uint64_t)w * h <= kMaxImagePixels) {
+            const UINT stride = w * 4;
+            out->px.resize((size_t)stride * h);
+            if (SUCCEEDED(conv->CopyPixels(nullptr, stride, (UINT)out->px.size(),
+                                           out->px.data()))) {
+                out->w = w;
+                out->h = h;
+                out->ok = true;
+            }
+        }
+    }
+    if (conv) conv->Release();
+    frame->Release();
+}
+
 void decodeThread(std::wstring path) {
     Decoded* out = new Decoded();
     out->path = path;
@@ -49,30 +187,23 @@ void decodeThread(std::wstring path) {
     if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                    IID_PPV_ARGS(&factory)))) {
         IWICBitmapDecoder* dec = nullptr;
-        if (SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                         WICDecodeMetadataCacheOnLoad, &dec))) {
-            IWICBitmapFrameDecode* frame = nullptr;
-            if (SUCCEEDED(dec->GetFrame(0, &frame))) {
-                IWICFormatConverter* conv = nullptr;
-                if (SUCCEEDED(factory->CreateFormatConverter(&conv)) &&
-                    SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
-                                               WICBitmapDitherTypeNone, nullptr, 0.0,
-                                               WICBitmapPaletteTypeCustom))) {
-                    UINT w = 0, h = 0;
-                    if (SUCCEEDED(conv->GetSize(&w, &h)) && w && h) {
-                        const UINT stride = w * 4;
-                        out->px.resize((size_t)stride * h);
-                        if (SUCCEEDED(conv->CopyPixels(nullptr, stride, (UINT)out->px.size(),
-                                                       out->px.data()))) {
-                            out->w = w;
-                            out->h = h;
-                            out->ok = true;
-                        }
+        if (isHttpUrl(path)) {
+            std::vector<BYTE> bytes;
+            if (downloadRemoteImage(path, bytes) && !bytes.empty()) {
+                IWICStream* stream = nullptr;
+                if (SUCCEEDED(factory->CreateStream(&stream))) {
+                    if (SUCCEEDED(stream->InitializeFromMemory(bytes.data(), (DWORD)bytes.size())) &&
+                        SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr,
+                                                                   WICDecodeMetadataCacheOnLoad, &dec))) {
+                        decodeFromDecoder(factory, dec, out);
+                        dec->Release();
                     }
+                    stream->Release();
                 }
-                if (conv) conv->Release();
-                frame->Release();
             }
+        } else if (SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                                WICDecodeMetadataCacheOnLoad, &dec))) {
+            decodeFromDecoder(factory, dec, out);
             dec->Release();
         }
         factory->Release();
@@ -91,6 +222,15 @@ void decodeThread(std::wstring path) {
 std::wstring resolveImagePath(const Tab& t, const std::wstring& src) {
     if (src.empty()) return std::wstring();
     std::wstring s = src;
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return {};
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    s = s.substr(a, b - a + 1);
+    if (s.size() >= 2 && s.front() == L'<' && s.back() == L'>')
+        s = s.substr(1, s.size() - 2);
+    if (s.rfind(L"//", 0) == 0 && s.size() > 2 && s[2] != L'/')
+        return L"https:" + s;
+    if (isHttpUrl(s)) return s;
     if (_wcsnicmp(s.c_str(), L"file://", 7) == 0) {
         wchar_t buf[1024] = L"";
         DWORD len = 1024;

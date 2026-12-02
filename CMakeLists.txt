@@ -22,7 +22,7 @@ add_executable(MdReader WIN32
     src/highlight.cpp
     res/mdreader.rc)
 target_include_directories(MdReader PRIVATE res)
-target_link_libraries(MdReader PRIVATE md4c d2d1 dwrite ole32 comdlg32 shell32 dwmapi uxtheme imm32 windowscodecs shlwapi uuid gdi32 user32)
+target_link_libraries(MdReader PRIVATE md4c d2d1 dwrite ole32 comdlg32 shell32 dwmapi uxtheme imm32 windowscodecs shlwapi winhttp uuid gdi32 user32)
 if(MINGW)
     target_link_options(MdReader PRIVATE -static -static-libgcc)
 endif()

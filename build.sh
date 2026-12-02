@@ -24,7 +24,7 @@ g++ -std=c++20 -O2 -mwindows -fno-exceptions -fno-rtti -ffunction-sections -fdat
     src/images.cpp src/highlight.cpp src/chrome.cpp src/source.cpp src/preview.cpp \
     "$obj/md4c.o" "$obj/entity.o" "$obj/mdreader.res.o" \
     -o "${1:-build/MdReader.exe}" \
-    -ld2d1 -ldwrite -limm32 -lwindowscodecs -lshlwapi -lole32 -lcomdlg32 -lshell32 -ldwmapi -luxtheme -luuid -lgdi32 -luser32 \
+    -ld2d1 -ldwrite -limm32 -lwindowscodecs -lshlwapi -lwinhttp -lole32 -lcomdlg32 -lshell32 -ldwmapi -luxtheme -luuid -lgdi32 -luser32 \
     -static -static-libgcc -Wl,--gc-sections -s
 
 ls -l "${1:-build/MdReader.exe}"

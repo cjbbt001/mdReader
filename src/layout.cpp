@@ -210,7 +210,7 @@ Item layoutBlock(App& app, const Block& b, float y, float cx, float cw) {
         bool known = imageInfo(path, &iw, &ih, &state);
         const float maxW = std::max(80.f, cw - b.quoteDepth * kQuoteIndent - b.listDepth * kListIndent);
         float drawW = known ? std::min((float)iw, maxW) : maxW;
-        float drawH = known ? drawW * (float)ih / (float)iw : drawW * 0.5625f;
+        float drawH = known ? drawW * (float)ih / (float)iw : std::min(160.f, maxW * 0.28f);
         if (drawH > 4000.f) drawH = 4000.f;
         it.x = cx + b.quoteDepth * kQuoteIndent + b.listDepth * kListIndent;
         it.w = drawW;
