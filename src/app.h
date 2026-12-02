@@ -194,6 +194,8 @@ void findJump(App& app);
 
 // ---- images ----
 void imagePoll(App& app);
+void imageReleaseDeviceResources();
+void imageRetryFailed();
 std::wstring resolveImagePath(const Tab& t, const std::wstring& src);
 bool imageInfo(const std::wstring& path, UINT* w, UINT* h, int* state);
 void requestImage(App& app, const std::wstring& path);

@@ -366,6 +366,7 @@ bool initGraphics(App& app) {
 }
 
 void releaseTarget(App& app) {
+    imageReleaseDeviceResources();
     app.rt.reset();
     ComPtr<ID2D1SolidColorBrush>* brushes[] = {
         &app.brShell, &app.brBg, &app.brPanel, &app.brSurface, &app.brSurfaceStrong, &app.brBorder,

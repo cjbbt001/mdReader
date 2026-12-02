@@ -664,6 +664,7 @@ void switchMode(App& app, Mode mode) {
     if (!app.hasTab() || app.tab().mode == mode) return;
     Tab& t = app.tab();
     if (mode == Mode::Preview) {
+        imageRetryFailed();
         t.mode = mode;
         syncEditorToPreview(app);
     } else {

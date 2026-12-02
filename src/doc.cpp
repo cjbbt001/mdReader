@@ -1,9 +1,80 @@
 #include "doc.h"
 #include <md4c.h>
+extern "C" {
+#include <entity.h>
+}
 #include <algorithm>
 #include <string_view>
 
 namespace {
+
+void appendCodepoint(std::wstring& out, unsigned cp) {
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+    if (cp <= 0xFFFF) {
+        out.push_back((wchar_t)cp);
+    } else {
+        cp -= 0x10000;
+        out.push_back((wchar_t)(0xD800 | (cp >> 10)));
+        out.push_back((wchar_t)(0xDC00 | (cp & 0x3FF)));
+    }
+}
+
+void appendEntity(std::wstring& out, const char* s, size_t n) {
+    if (n >= 4 && s[0] == '&' && s[1] == '#' && s[n - 1] == ';') {
+        unsigned cp = 0;
+        bool hex = (s[2] == 'x' || s[2] == 'X');
+        size_t i = hex ? 3 : 2;
+        if (i < n - 1) {
+            bool valid = true;
+            for (; i < n - 1; ++i) {
+                unsigned d = 0;
+                char ch = s[i];
+                if (ch >= '0' && ch <= '9') d = (unsigned)(ch - '0');
+                else if (hex && ch >= 'a' && ch <= 'f') d = 10u + (unsigned)(ch - 'a');
+                else if (hex && ch >= 'A' && ch <= 'F') d = 10u + (unsigned)(ch - 'A');
+                else { valid = false; break; }
+                cp = cp * (hex ? 16u : 10u) + d;
+                if (cp > 0x10FFFF) cp = 0x110000;
+            }
+            if (valid) {
+                appendCodepoint(out, cp);
+                return;
+            }
+        }
+    } else if (n >= 3 && s[0] == '&' && s[n - 1] == ';') {
+        if (const ENTITY* ent = entity_lookup(s, n)) {
+            appendCodepoint(out, ent->codepoints[0]);
+            if (ent->codepoints[1]) appendCodepoint(out, ent->codepoints[1]);
+            return;
+        }
+    }
+    out += widen(s, n);
+}
+
+std::wstring decodeAttribute(const MD_ATTRIBUTE& attr) {
+    if (!attr.text || !attr.size) return {};
+    if (!attr.substr_types || !attr.substr_offsets) return widen(attr.text, attr.size);
+    std::wstring out;
+    for (int i = 0; attr.substr_offsets[i] < attr.size; ++i) {
+        MD_OFFSET beg = attr.substr_offsets[i];
+        MD_OFFSET end = attr.substr_offsets[i + 1];
+        if (end <= beg || end > attr.size) continue;
+        const char* p = attr.text + beg;
+        size_t len = (size_t)(end - beg);
+        switch (attr.substr_types[i]) {
+        case MD_TEXT_NULLCHAR:
+            out.push_back(0xFFFD);
+            break;
+        case MD_TEXT_ENTITY:
+            appendEntity(out, p, len);
+            break;
+        default:
+            out += widen(p, len);
+            break;
+        }
+    }
+    return out;
+}
 
 bool emptyParagraphTag(std::string_view line) {
     const size_t first = line.find_first_not_of(" \t");
@@ -273,7 +344,7 @@ int onEnterSpan(MD_SPANTYPE t, void* d, void* ud) {
         auto* a = (MD_SPAN_A_DETAIL*)d;
         if (a && a->href.size) {
             c.link = (int)c.doc->links.size();
-            c.doc->links.push_back(widen(a->href.text, a->href.size));
+            c.doc->links.push_back(decodeAttribute(a->href));
         }
         break;
     }
@@ -283,7 +354,7 @@ int onEnterSpan(MD_SPANTYPE t, void* d, void* ud) {
         c.imageStarted = false;
         c.imgSrc.clear();
         c.imgAlt.clear();
-        if (im && im->src.text) c.imgSrc = widen(im->src.text, im->src.size);
+        if (im && im->src.text) c.imgSrc = decodeAttribute(im->src);
         break;
     }
     default: break;

@@ -2,11 +2,25 @@
 #include <wincodec.h>
 #include <shlwapi.h>
 #include <winhttp.h>
+#include <atomic>
 #include <condition_variable>
 #include <unordered_map>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#ifndef WINHTTP_OPTION_DECOMPRESSION
+#define WINHTTP_OPTION_DECOMPRESSION 118
+#endif
+#ifndef WINHTTP_DECOMPRESSION_FLAG_GZIP
+#define WINHTTP_DECOMPRESSION_FLAG_GZIP 0x00000001
+#endif
+#ifndef WINHTTP_DECOMPRESSION_FLAG_DEFLATE
+#define WINHTTP_DECOMPRESSION_FLAG_DEFLATE 0x00000002
+#endif
+#ifndef WINHTTP_OPTION_IPV6_FAST_FALLBACK
+#define WINHTTP_OPTION_IPV6_FAST_FALLBACK 134
+#endif
 
 namespace {
 
@@ -14,6 +28,11 @@ constexpr size_t kMaxRemoteBytes = 24 * 1024 * 1024;
 constexpr UINT kMaxImageDim = 16384;
 constexpr uint64_t kMaxImagePixels = 64000000;
 constexpr int kMaxNetDownloads = 4;
+constexpr wchar_t kUserAgent[] =
+    L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    L"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+constexpr wchar_t kAcceptHeader[] =
+    L"Accept: image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8";
 
 struct ImgEntry {
     ComPtr<ID2D1Bitmap> bmp;
@@ -71,68 +90,393 @@ struct NetSlot {
     }
 };
 
-bool fetchOnce(const std::wstring& url, std::vector<BYTE>& out) {
-    std::wstring cleanUrl = url;
-    size_t hash = cleanUrl.find(L'#');
-    if (hash != std::wstring::npos) cleanUrl.resize(hash);
+std::wstring trimSpaces(const std::wstring& s) {
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return {};
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
 
+std::wstring normalizeHttpUrl(const std::wstring& raw) {
+    std::wstring s = trimSpaces(raw);
+    if (!isHttpUrl(s)) return {};
+    size_t hash = s.find(L'#');
+    if (hash != std::wstring::npos) s.resize(hash);
+    for (wchar_t ch : s) {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\0') return {};
+    }
+    int need = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return {};
+    std::string utf8((size_t)need, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), utf8.data(), need, nullptr, nullptr);
+
+    static const wchar_t kHex[] = L"0123456789ABCDEF";
+    std::wstring out;
+    out.reserve(utf8.size());
+    for (unsigned char b : utf8) {
+        bool encode = (b <= 0x20 || b >= 0x7F || b == '"' || b == '<' || b == '>' ||
+                       b == '\\' || b == '^' || b == '`' || b == '{' || b == '|' || b == '}');
+        if (encode) {
+            out.push_back(L'%');
+            out.push_back(kHex[(b >> 4) & 0xF]);
+            out.push_back(kHex[b & 0xF]);
+        } else {
+            out.push_back((wchar_t)b);
+        }
+    }
+    return out;
+}
+
+std::wstring originReferer(const std::wstring& url) {
+    size_t sep = url.find(L"://");
+    if (sep == std::wstring::npos) return {};
+    size_t slash = url.find(L'/', sep + 3);
+    if (slash == std::wstring::npos) return url + L"/";
+    return url.substr(0, slash + 1);
+}
+
+std::wstring extractHost(const std::wstring& url) {
+    size_t sep = url.find(L"://");
+    if (sep == std::wstring::npos) return {};
+    size_t start = sep + 3;
+    size_t end = url.find_first_of(L"/?#", start);
+    std::wstring authority = (end == std::wstring::npos) ? url.substr(start) : url.substr(start, end - start);
+    size_t at = authority.rfind(L'@');
+    if (at != std::wstring::npos) authority = authority.substr(at + 1);
+    if (!authority.empty() && authority.front() == L'[') {
+        size_t close = authority.find(L']');
+        if (close != std::wstring::npos) return authority.substr(1, close - 1);
+    }
+    size_t colon = authority.rfind(L':');
+    if (colon != std::wstring::npos) authority.resize(colon);
+    return authority;
+}
+
+bool wildcardMatchI(const wchar_t* pat, const wchar_t* str) {
+    const wchar_t* star = nullptr;
+    const wchar_t* ss = str;
+    while (*str) {
+        if (*pat == L'*') {
+            star = pat++;
+            ss = str;
+        } else if (*pat == L'?' || towlower(*pat) == towlower(*str)) {
+            ++pat;
+            ++str;
+        } else if (star) {
+            pat = star + 1;
+            str = ++ss;
+        } else {
+            return false;
+        }
+    }
+    while (*pat == L'*') ++pat;
+    return *pat == L'\0';
+}
+
+bool matchesBypassList(const std::wstring& host, const wchar_t* bypass) {
+    if (!bypass || !*bypass || host.empty()) return false;
+    std::wstring list(bypass);
+    size_t pos = 0;
+    while (pos < list.size()) {
+        size_t next = list.find_first_of(L";, ", pos);
+        if (next == std::wstring::npos) next = list.size();
+        std::wstring rule = trimSpaces(list.substr(pos, next - pos));
+        pos = next + 1;
+        if (rule.empty()) continue;
+        if (_wcsicmp(rule.c_str(), L"<local>") == 0) {
+            if (host.find(L'.') == std::wstring::npos) return true;
+            continue;
+        }
+        size_t sep = rule.find(L"://");
+        if (sep != std::wstring::npos) rule = rule.substr(sep + 3);
+        size_t colon = rule.rfind(L':');
+        if (colon != std::wstring::npos && rule.find(L']') == std::wstring::npos)
+            rule.resize(colon);
+        if (!rule.empty() && wildcardMatchI(rule.c_str(), host.c_str())) return true;
+    }
+    return false;
+}
+
+std::wstring ensureProxyScheme(std::wstring val, const wchar_t* defaultScheme) {
+    val = trimSpaces(val);
+    if (val.empty()) return {};
+    if (val.find(L"://") != std::wstring::npos) return val;
+    return std::wstring(defaultScheme) + val;
+}
+
+std::wstring parseProxyForScheme(const wchar_t* raw, bool isHttps) {
+    if (!raw || !*raw) return {};
+    std::wstring s(raw);
+    std::wstring exact, httpFallback, socksFallback, bare;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t next = s.find_first_of(L"; ", pos);
+        if (next == std::wstring::npos) next = s.size();
+        std::wstring tok = trimSpaces(s.substr(pos, next - pos));
+        pos = next + 1;
+        if (tok.empty()) continue;
+        if (_wcsicmp(tok.c_str(), L"DIRECT") == 0) continue;
+        size_t eq = tok.find(L'=');
+        if (eq == std::wstring::npos) {
+            if (bare.empty()) bare = ensureProxyScheme(tok, L"http://");
+        } else {
+            std::wstring key = trimSpaces(tok.substr(0, eq));
+            std::wstring val = trimSpaces(tok.substr(eq + 1));
+            if (val.empty()) continue;
+            if ((isHttps && _wcsicmp(key.c_str(), L"https") == 0) ||
+                (!isHttps && _wcsicmp(key.c_str(), L"http") == 0)) {
+                exact = ensureProxyScheme(val, L"http://");
+            } else if (_wcsicmp(key.c_str(), L"http") == 0) {
+                httpFallback = ensureProxyScheme(val, L"http://");
+            } else if (_wcsnicmp(key.c_str(), L"socks", 5) == 0) {
+                socksFallback = ensureProxyScheme(val, L"socks5h://");
+            }
+        }
+    }
+    if (!exact.empty()) return exact;
+    if (!bare.empty()) return bare;
+    if (!httpFallback.empty()) return httpFallback;
+    return socksFallback;
+}
+
+std::wstring resolveSystemProxy(const std::wstring& url) {
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie = {};
+    if (!WinHttpGetIEProxyConfigForCurrentUser(&ie)) return {};
+
+    bool isHttps = (_wcsnicmp(url.c_str(), L"https://", 8) == 0);
+    std::wstring result;
+    if (ie.lpszProxy && *ie.lpszProxy) {
+        std::wstring host = extractHost(url);
+        if (!matchesBypassList(host, ie.lpszProxyBypass))
+            result = parseProxyForScheme(ie.lpszProxy, isHttps);
+    } else if (ie.lpszAutoConfigUrl && *ie.lpszAutoConfigUrl) {
+        HINTERNET session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (session) {
+            WinHttpSetTimeouts(session, 3000, 3000, 3000, 3000);
+            WINHTTP_AUTOPROXY_OPTIONS opts = {};
+            opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+            opts.lpszAutoConfigUrl = ie.lpszAutoConfigUrl;
+            opts.fAutoLogonIfChallenged = TRUE;
+            WINHTTP_PROXY_INFO pinfo = {};
+            if (WinHttpGetProxyForUrl(session, url.c_str(), &opts, &pinfo)) {
+                if (pinfo.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && pinfo.lpszProxy)
+                    result = parseProxyForScheme(pinfo.lpszProxy, isHttps);
+                if (pinfo.lpszProxy) GlobalFree(pinfo.lpszProxy);
+                if (pinfo.lpszProxyBypass) GlobalFree(pinfo.lpszProxyBypass);
+            }
+            WinHttpCloseHandle(session);
+        }
+    }
+
+    if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+    if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+    if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+    return result;
+}
+
+const std::wstring& systemCurlPath() {
+    static std::wstring path = [] {
+        wchar_t sysDir[MAX_PATH] = L"";
+        UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+        if (n > 0 && n < MAX_PATH - 10) {
+            std::wstring p(sysDir, n);
+            p += L"\\curl.exe";
+            DWORD attr = GetFileAttributesW(p.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
+                return p;
+        }
+        return std::wstring();
+    }();
+    return path;
+}
+
+std::wstring quoteArg(const std::wstring& arg) {
+    std::wstring out;
+    out.reserve(arg.size() + 2);
+    out.push_back(L'"');
+    size_t bs = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++bs;
+        } else if (ch == L'"') {
+            out.append(bs * 2 + 1, L'\\');
+            out.push_back(L'"');
+            bs = 0;
+        } else {
+            if (bs) { out.append(bs, L'\\'); bs = 0; }
+            out.push_back(ch);
+        }
+    }
+    if (bs) out.append(bs * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+bool fetchWithCurl(const std::wstring& url, const std::wstring& proxy,
+                   const std::wstring& referer, bool revokeBestEffort,
+                   std::vector<BYTE>& out, DWORD* exitCodeOut) {
+    if (exitCodeOut) *exitCodeOut = 1;
+    const std::wstring& curl = systemCurlPath();
+    if (curl.empty()) return false;
+
+    std::wstring cmd = quoteArg(curl);
+    cmd += L" -s -S -f -L -g --max-redirs 8"
+           L" --proto =http,https --proto-redir =http,https"
+           L" --compressed --connect-timeout 10 --max-time 25"
+           L" --max-filesize 25165824";
+    if (revokeBestEffort) cmd += L" --ssl-revoke-best-effort";
+    cmd += L" -A ";
+    cmd += quoteArg(kUserAgent);
+    cmd += L" -H ";
+    cmd += quoteArg(kAcceptHeader);
+    if (!referer.empty()) {
+        cmd += L" -e ";
+        cmd += quoteArg(referer);
+    }
+    if (!proxy.empty()) {
+        cmd += L" --proxy ";
+        cmd += quoteArg(proxy);
+    }
+    cmd += L" -- ";
+    cmd += quoteArg(url);
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE outRead = nullptr, outWrite = nullptr;
+    if (!CreatePipe(&outRead, &outWrite, &sa, 0)) return false;
+    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (nul == INVALID_HANDLE_VALUE) {
+        CloseHandle(outRead);
+        CloseHandle(outWrite);
+        return false;
+    }
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul;
+    si.hStdOutput = outWrite;
+    si.hStdError = nul;
+
+    PROCESS_INFORMATION pi = {};
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+
+    BOOL created = CreateProcessW(curl.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE,
+                                  CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(outWrite);
+    CloseHandle(nul);
+    if (!created) {
+        CloseHandle(outRead);
+        return false;
+    }
+
+    out.clear();
+    BYTE buf[65536];
+    DWORD read = 0;
+    bool overflow = false;
+    while (ReadFile(outRead, buf, sizeof(buf), &read, nullptr) && read > 0) {
+        if (out.size() + read > kMaxRemoteBytes) {
+            overflow = true;
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+        out.insert(out.end(), buf, buf + read);
+    }
+    CloseHandle(outRead);
+
+    DWORD wait = WaitForSingleObject(pi.hProcess, 5000);
+    DWORD exitCode = 1;
+    if (wait != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 1);
+    } else {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (exitCodeOut) *exitCodeOut = exitCode;
+    if (overflow || exitCode != 0 || out.empty()) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool fetchWithWinHttp(const std::wstring& url, const std::wstring& referer,
+                      std::vector<BYTE>& out, DWORD* httpStatusOut) {
+    if (httpStatusOut) *httpStatusOut = 0;
     URL_COMPONENTS uc = {};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256] = L"";
-    wchar_t path[4096] = L"";
+    std::vector<wchar_t> path(url.size() + 2, L'\0');
     uc.lpszHostName = host;
     uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = 4096;
-    if (!WinHttpCrackUrl(cleanUrl.c_str(), (DWORD)cleanUrl.size(), 0, &uc) || !uc.dwHostNameLength)
+    uc.lpszUrlPath = path.data();
+    uc.dwUrlPathLength = (DWORD)path.size();
+    if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc) || !uc.dwHostNameLength)
         return false;
 
-    const wchar_t* ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-    HINTERNET session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) {
-        session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!session) return false;
 
-    WinHttpSetTimeouts(session, 6000, 10000, 10000, 20000);
+    WinHttpSetTimeouts(session, 5000, 6000, 10000, 20000);
     DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+    DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+    WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+    BOOL fastFallback = TRUE;
+    WinHttpSetOption(session, WINHTTP_OPTION_IPV6_FAST_FALLBACK, &fastFallback, sizeof(fastFallback));
 
     bool ok = false;
     HINTERNET connect = WinHttpConnect(session, host, uc.nPort, 0);
     if (connect) {
         DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-        const wchar_t* reqPath = uc.dwUrlPathLength ? path : L"/";
+        const wchar_t* reqPath = uc.dwUrlPathLength ? path.data() : L"/";
         HINTERNET request = WinHttpOpenRequest(connect, L"GET", reqPath, nullptr,
-                                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+                                               referer.empty() ? WINHTTP_NO_REFERER : referer.c_str(),
+                                               WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
         if (request) {
-            // Prefer formats supported natively by Windows WIC (avoid AVIF negotiation)
-            WinHttpAddRequestHeaders(request, L"Accept: image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8\r\n",
-                                     (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+            std::wstring accept = std::wstring(kAcceptHeader) + L"\r\n";
+            WinHttpAddRequestHeaders(request, accept.c_str(), (DWORD)-1,
+                                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
             if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(request, nullptr)) {
                 DWORD status = 0, sz = sizeof(status);
                 if (WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX) &&
-                    status >= 200 && status < 300) {
-                    out.clear();
-                    for (;;) {
-                        DWORD avail = 0;
-                        if (!WinHttpQueryDataAvailable(request, &avail)) break;
-                        if (avail == 0) { ok = !out.empty(); break; }
-                        if (out.size() + avail > kMaxRemoteBytes) { out.clear(); break; }
-                        size_t offset = out.size();
-                        out.resize(offset + avail);
-                        DWORD read = 0;
-                        if (!WinHttpReadData(request, out.data() + offset, avail, &read)) {
-                            out.clear();
-                            break;
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX)) {
+                    if (httpStatusOut) *httpStatusOut = status;
+                    if (status >= 200 && status < 300) {
+                        out.clear();
+                        for (;;) {
+                            DWORD avail = 0;
+                            if (!WinHttpQueryDataAvailable(request, &avail)) break;
+                            if (avail == 0) { ok = !out.empty(); break; }
+                            if (out.size() + avail > kMaxRemoteBytes) { out.clear(); break; }
+                            size_t offset = out.size();
+                            out.resize(offset + avail);
+                            DWORD read = 0;
+                            if (!WinHttpReadData(request, out.data() + offset, avail, &read)) {
+                                out.clear();
+                                break;
+                            }
+                            out.resize(offset + read);
+                            if (read == 0) { ok = !out.empty(); break; }
                         }
-                        out.resize(offset + read);
-                        if (read == 0) { ok = !out.empty(); break; }
                     }
                 }
             }
@@ -144,12 +488,44 @@ bool fetchOnce(const std::wstring& url, std::vector<BYTE>& out) {
     return ok;
 }
 
-bool downloadRemoteImage(const std::wstring& url, std::vector<BYTE>& out) {
+bool downloadRemoteImage(const std::wstring& rawUrl, std::vector<BYTE>& out) {
+    std::wstring url = normalizeHttpUrl(rawUrl);
+    if (url.empty()) return false;
+
     NetSlot slot;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (fetchOnce(url, out)) return true;
-        out.clear();
+    std::wstring proxy = resolveSystemProxy(url);
+    std::wstring referer = originReferer(url);
+
+    static std::atomic<bool> curlSupportsRevokeFlag{true};
+    if (!systemCurlPath().empty()) {
+        DWORD code = 0;
+        bool useRevoke = curlSupportsRevokeFlag.load(std::memory_order_relaxed);
+        if (fetchWithCurl(url, proxy, {}, useRevoke, out, &code)) return true;
+        if (code == 2 && useRevoke) {
+            curlSupportsRevokeFlag.store(false, std::memory_order_relaxed);
+            useRevoke = false;
+            if (fetchWithCurl(url, proxy, {}, false, out, &code)) return true;
+        }
+        if (code == 22) {
+            // HTTP error (e.g. 403 hotlink check): retry with same-origin Referer
+            if (!referer.empty() && fetchWithCurl(url, proxy, referer, useRevoke, out, &code))
+                return true;
+        } else {
+            // Transient network / TLS handshake error (e.g. cold TUN/proxy connection): retry once
+            Sleep(300);
+            if (fetchWithCurl(url, proxy, {}, useRevoke, out, &code)) return true;
+            if (code == 22 && !referer.empty() && fetchWithCurl(url, proxy, referer, useRevoke, out, &code))
+                return true;
+        }
     }
+
+    DWORD status = 0;
+    if (fetchWithWinHttp(url, {}, out, &status)) return true;
+    out.clear();
+    if ((status == 401 || status == 403) && !referer.empty() &&
+        fetchWithWinHttp(url, referer, out, &status))
+        return true;
+    out.clear();
     return false;
 }
 
@@ -284,6 +660,19 @@ ID2D1Bitmap* imageBitmap(const std::wstring& path) {
     return it->second.bmp.get();
 }
 
+void imageReleaseDeviceResources() {
+    for (auto& kv : cache()) {
+        kv.second.bmp.reset();
+        if (kv.second.ready) kv.second.ready = false;
+    }
+}
+
+void imageRetryFailed() {
+    for (auto& kv : cache()) {
+        if (kv.second.failed && !kv.second.pending) kv.second.failed = false;
+    }
+}
+
 void imagePoll(App& app) {
     std::vector<Decoded*> items;
     {
@@ -296,6 +685,7 @@ void imagePoll(App& app) {
         e.pending = false;
         e.w = d->w;
         e.h = d->h;
+        if (d->ok && !app.rt) createTarget(app);
         if (!d->ok || !app.rt) {
             e.failed = true;
         } else {
@@ -309,6 +699,7 @@ void imagePoll(App& app) {
                                                &props, bmp.put()))) {
                 e.bmp = std::move(bmp);
                 e.ready = true;
+                e.failed = false;
             } else {
                 e.failed = true;
             }

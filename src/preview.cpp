@@ -570,6 +570,7 @@ void reloadTabFromDisk(App& app, int index, const std::wstring& text) {
         ? std::min(blockForLine(tab.doc, line), (int)tab.doc.blocks.size() - 1) : -1;
     tab.pendingOffset = offset;
     if (active) {
+        imageRetryFailed();
         layoutReset(app);
         if (editing) setEditRange(tab);
         ensureLayoutForView(app);
