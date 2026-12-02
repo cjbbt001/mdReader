@@ -4,6 +4,7 @@
 #include "layout.h"
 #include "tab.h"
 #include "theme.h"
+#include <algorithm>
 
 #define WM_APP_INIT (WM_APP + 2)
 #define WM_APP_IMAGE (WM_APP + 3)
@@ -15,15 +16,17 @@ struct App {
     ComPtr<IDWriteFactory> dwrite;
     ComPtr<ID2D1HwndRenderTarget> rt;
 
-    ComPtr<ID2D1SolidColorBrush> brText, brMuted, brLink, brCodeBg, brCodeText, brRule,
-        brQuote, brTableHead, brTableLine, brThumb, brPanel, brAccent, brSel, brHilite,
+    ComPtr<ID2D1SolidColorBrush> brShell, brBg, brPanel, brSurface, brSurfaceStrong, brBorder,
+        brText, brMuted, brFaint, brCodeBg, brCodeText, brQuote, brQuoteBg,
+        brTableHead, brTableLine, brThumb, brSel, brHilite, brHiliteBorder,
         brKw, brStr, brCom, brNum;
 
     ComPtr<IDWriteTextFormat> fmtBody, fmtCode, fmtTable, fmtTableHead,
-        fmtMarkerRight, fmtToc, fmtBtn, fmtTab, fmtTabActive, fmtSource,
-        fmtStatus, fmtIcon, fmtIconBold, fmtIconItalic, fmtIconMono, fmtCaption, fmtHead[6];
+        fmtMarkerRight, fmtToc, fmtTocActive, fmtTab, fmtTabActive,
+        fmtSource, fmtSourceNum, fmtStatus, fmtStatusMid, fmtStatusRight,
+        fmtIcon, fmtIconBold, fmtIconItalic, fmtIconMono, fmtCaption, fmtHead[6];
 
-    float codeSpanSize = 14.f;
+    float codeSpanSize = 13.5f;
 
     Theme th;
     std::vector<Tab> tabs;
@@ -33,18 +36,35 @@ struct App {
     const Tab& tab() const { return tabs[(size_t)active]; }
     bool hasTab() const { return active >= 0 && active < (int)tabs.size(); }
 
-    // ---- chrome geometry (DIPs) ----
-    float tabStripH = 34.f;
-    float toolbarH = 36.f;
-    float statusH = 24.f;
-    float outlineW = 236.f;
+    // ---- chrome & card geometry (DIPs) ----
+    static constexpr float kCardPad = 10.f;
+    static constexpr float kSashGap = 8.f;
+    static constexpr float kCardRadius = 12.f;
+    static constexpr float kOutlineMinW = 160.f;
+    static constexpr float kOutlineMaxW = 480.f;
 
-    float contentTop() const { return tabStripH + toolbarH; }
-    float contentRight() const { return showOutline ? vw - outlineW : vw; }
-    float viewH() const { return vh - contentTop() - statusH; }
+    float tabStripH = 48.f;
+    float statusH = 26.f;
+    float outlineW = 240.f;
 
     bool showOutline = false;
+    bool showToolbar = false;
     float outlineScroll = 0.f;
+
+    float cardTop() const { return tabStripH + 2.f; }
+    float cardBottom() const { return std::max(cardTop() + 20.f, vh - statusH - 2.f); }
+    float contentLeft() const { return kCardPad; }
+    float contentRight() const {
+        float limit = showOutline ? (vw - kCardPad - outlineW - kSashGap) : (vw - kCardPad);
+        return std::max(contentLeft() + 120.f, limit);
+    }
+    float contentTop() const { return cardTop(); }
+    float viewH() const { return std::max(1.f, cardBottom() - cardTop()); }
+    float toolbarInset() const { return showToolbar ? 52.f : 0.f; }
+
+    D2D1_RECT_F mainCardRect() const { return rect(contentLeft(), cardTop(), contentRight(), cardBottom()); }
+    D2D1_RECT_F outlineCardRect() const { return rect(contentRight() + kSashGap, cardTop(), vw - kCardPad, cardBottom()); }
+    D2D1_RECT_F outlineSashRect() const { return rect(contentRight() - 2.f, cardTop(), contentRight() + kSashGap + 2.f, cardBottom()); }
 
     // ---- find bar ----
     bool findOpen = false;
@@ -58,9 +78,14 @@ struct App {
 
     // ---- interaction ----
     int hoverBtn = -1;
+    int hoverTab = -1;
     int hoverCloseTab = -1;
+    bool hoverSash = false;
     bool dragThumb = false;
     float dragGrab = 0.f;
+    bool dragOutline = false;
+    float dragOutlineStartX = 0.f;
+    float dragOutlineStartW = 0.f;
     bool selecting = false;
     bool closing = false;
     bool composing = false;
@@ -90,8 +115,10 @@ void closeTab(App& app, int index);
 void selectTab(App& app, int index);
 void switchMode(App& app, Mode mode);
 void toggleMode(App& app);
-bool saveTab(App& app);           // false when cancelled/failed
+void toggleToolbar(App& app);
+bool saveTab(App& app);
 bool saveTabAs(App& app);
+void updateCharCount(Tab& tab);
 void rememberReadingPosition(App& app, const Tab& tab);
 void syncEditorToPreview(App& app);
 void updatePreviewEditor(App& app, bool changed);
@@ -99,6 +126,7 @@ void finishPreviewEdit(App& app);
 void startPreviewEdit(App& app, Pos pos, bool extend);
 bool previewMouseDown(App& app, float x, float y, bool extend);
 bool previewHitEditor(App& app, float x, float y, Pos& pos);
+bool previewMoveVertical(App& app, int deltaRows, bool extend);
 int previewLinkAt(App& app, float x, float y);
 void openPreviewLink(App& app, int id);
 bool previewCaretPoint(App& app, float& x, float& y, float& height);
@@ -108,10 +136,24 @@ int blockForLine(const Doc& doc, int line);
 void restoreReadingPosition(App& app);
 void reloadTabFromDisk(App& app, int index, const std::wstring& text);
 
-// ---- layout / scrolling ----
+// ---- source view (wrapped VS Code-style plain text) ----
+void srcDraw(App& app);
+void srcSyncLayout(App& app);
+void srcHitTestPoint(App& app, float x, float y, Pos* p);
+bool srcCaretPoint(App& app, float& x, float& y, float& height);
+void srcMoveVertical(App& app, int deltaRows, bool extend);
+void srcScrollBy(App& app, float dy);
+void srcScrollTo(App& app, float y);
+void srcScrollToLine(App& app, int line);
+int srcTopLine(App& app);
+float srcGutterW(const App& app);
+float srcLineHeight();
+
+// ---- layout / scrolling / outline ----
 void scrollTo(App& app, float y);
 void ensureLayoutForView(App& app);
 void toggleOutline(App& app);
+void clampOutlineWidth(App& app);
 void scrollToBlock(App& app, int blockIndex, float offset = -6.f);
 void resolvePendingScroll(App& app);
 void scrollOutline(App& app, float dy);
@@ -133,7 +175,6 @@ void edRedo(App& app);
 void edMouseDown(App& app, float x, float y, bool extend);
 void edMouseDrag(App& app, float x, float y);
 void edEnsureCaretVisible(App& app);
-void edMoveCaretLine(App& app, int delta);
 void applyFormat(App& app, int action);
 void edSelectAll(App& app);
 
@@ -162,4 +203,3 @@ void highlightCode(const std::wstring& code, const std::wstring& lang, std::vect
 void loadState(App& app);
 void saveState(App& app);
 void registerShell(bool install);
-void openHelp(App& app);

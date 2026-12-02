@@ -5,32 +5,36 @@
 
 namespace {
 
-const float kMarginX = 30.f;
-const float kMarginTop = 16.f;
-const float kMarginBottom = 48.f;
-const float kMaxContent = 860.f;
-const float kListIndent = 24.f;
-const float kQuoteIndent = 16.f;
-const float kCodePad = 12.f;
+constexpr float kMarginX = 36.f;
+constexpr float kBaseMarginTop = 22.f;
+constexpr float kMarginBottom = 56.f;
+constexpr float kMaxContent = 740.f;
+constexpr float kListIndent = 24.f;
+constexpr float kQuoteIndent = 18.f;
+constexpr float kCodePad = 14.f;
+
+float marginTop(const App& a) { return kBaseMarginTop + a.toolbarInset(); }
 
 float contentW(const App& a) {
-    float w = a.contentRight() - 2 * kMarginX;
-    if (w > kMaxContent) w = kMaxContent;
-    if (w < 80.f) w = 80.f;
-    return w;
+    float cardW = a.contentRight() - a.contentLeft();
+    float w = cardW - 2.f * kMarginX;
+    return std::clamp(w, 80.f, kMaxContent);
 }
 
-float contentX(const App& a) { return std::floor((a.contentRight() - contentW(a)) * 0.5f); }
+float contentX(const App& a) {
+    float cardW = a.contentRight() - a.contentLeft();
+    return a.contentLeft() + std::floor((cardW - contentW(a)) * 0.5f);
+}
 
 float gapBefore(const Block& b) {
     switch (b.kind) {
     case BKind::Heading:
-        if (b.level <= 1) return 22.f;
-        if (b.level == 2) return 20.f;
+        if (b.level <= 1) return 24.f;
+        if (b.level == 2) return 22.f;
         return 16.f;
-    case BKind::Code: return 6.f;
-    case BKind::Rule: return 10.f;
-    case BKind::Table: return 10.f;
+    case BKind::Code: return 8.f;
+    case BKind::Rule: return 12.f;
+    case BKind::Table: return 12.f;
     case BKind::Bullet:
     case BKind::Ordered:
     case BKind::Para: return 0.f;
@@ -57,8 +61,7 @@ float gapAfter(const Block& b) {
 float layoutHeight(IDWriteTextLayout* tl) {
     if (!tl) return 0.f;
     DWRITE_TEXT_METRICS m = {};
-    if (FAILED(tl->GetMetrics(&m))) return 0.f;
-    return m.height;
+    return SUCCEEDED(tl->GetMetrics(&m)) ? m.height : 0.f;
 }
 
 ComPtr<IDWriteTextLayout> makeLayout(App& app, const std::vector<Run>& runs,
@@ -88,11 +91,14 @@ ComPtr<IDWriteTextLayout> makeLayout(App& app, const std::vector<Run>& runs,
             tl->SetDrawingEffect(app.brCodeText.get(), range);
         }
         if (sp.r->link >= 0) {
-            tl->SetDrawingEffect(app.brLink.get(), range);
+            tl->SetDrawingEffect(app.brText.get(), range);
             tl->SetUnderline(TRUE, range);
         }
         switch (sp.r->tok) {
-        case 1: tl->SetDrawingEffect(app.brKw.get(), range); break;
+        case 1:
+            tl->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range);
+            tl->SetDrawingEffect(app.brKw.get(), range);
+            break;
         case 2: tl->SetDrawingEffect(app.brStr.get(), range); break;
         case 3: tl->SetDrawingEffect(app.brCom.get(), range); break;
         case 4: tl->SetDrawingEffect(app.brNum.get(), range); break;
@@ -120,17 +126,15 @@ Item layoutTable(App& app, const Block& b, float y, float cx, float cw) {
     for (const auto& r : b.cells) {
         for (int c = 0; c < (int)r.size(); ++c) {
             auto tl = makeLayout(app, r[c], app.fmtTable.get(), 10000.f);
-            float wid = 0.f;
             if (tl) {
                 DWRITE_TEXT_METRICS m = {};
                 tl->GetMetrics(&m);
-                wid = m.widthIncludingTrailingWhitespace;
+                need[c] = std::max(need[c], m.widthIncludingTrailingWhitespace);
             }
-            need[c] = std::max(need[c], wid);
         }
     }
     float total = 0.f;
-    for (int c = 0; c < cols; ++c) { need[c] += pad * 2; total += need[c]; }
+    for (int c = 0; c < cols; ++c) { need[c] += pad * 2.f; total += need[c]; }
     if (total > cw) {
         float k = cw / total;
         for (auto& w : need) w = std::max(48.f, w * k);
@@ -160,11 +164,11 @@ Item layoutTable(App& app, const Block& b, float y, float cx, float cw) {
             if (c >= (int)b.cells[r].size() || b.cells[r][c].empty()) continue;
             IDWriteTextFormat* f = (r < it.headerRows) ? app.fmtTableHead.get() : app.fmtTable.get();
             auto& slot = it.cells[(size_t)r * (size_t)cols + (size_t)c];
-            slot = makeLayout(app, b.cells[r][c], f, it.colW[c] - pad * 2);
+            slot = makeLayout(app, b.cells[r][c], f, std::max(24.f, it.colW[c] - pad * 2.f));
             h = std::max(h, layoutHeight(slot.get()));
         }
         it.rowY[r] = ry;
-        it.rowH[r] = h + pad * 2;
+        it.rowH[r] = h + pad * 2.f;
         ry += it.rowH[r];
     }
     it.h = ry - it.y + 1.f;
@@ -182,7 +186,7 @@ Item layoutBlock(App& app, const Block& b, float y, float cx, float cw) {
     if (b.kind == BKind::Rule) {
         it.x = cx;
         it.w = cw;
-        it.h = 2.f;
+        it.h = 1.f;
         return it;
     }
 
@@ -191,8 +195,9 @@ Item layoutBlock(App& app, const Block& b, float y, float cx, float cw) {
     float w = cw - ind;
     bool isList = (b.kind == BKind::Bullet || b.kind == BKind::Ordered);
     if (isList) {
-        const float gutter = b.kind == BKind::Ordered && !b.task ?
-            std::max(20.f, 11.f + 9.f * (float)std::to_wstring(b.number).size()) : 20.f;
+        const float gutter = b.kind == BKind::Ordered && !b.task
+            ? std::max(22.f, 11.f + 9.f * (float)std::to_wstring(b.number).size())
+            : 22.f;
         x += gutter;
         w -= gutter;
     }
@@ -220,24 +225,22 @@ Item layoutBlock(App& app, const Block& b, float y, float cx, float cw) {
         if (!code.empty() && code.back() == L'\n') code.pop_back();
         std::vector<Run> codeRuns;
         highlightCode(code, b.lang, codeRuns);
-        it.tl = makeLayout(app, codeRuns, app.fmtCode.get(), std::max(60.f, w - kCodePad * 2));
+        it.tl = makeLayout(app, codeRuns, app.fmtCode.get(), std::max(60.f, w - kCodePad * 2.f));
         float h = layoutHeight(it.tl.get());
         FLOAT lineHeight = 0.f, baseline = 0.f;
         DWRITE_LINE_SPACING_METHOD method;
         app.fmtCode->GetLineSpacing(&method, &lineHeight, &baseline);
-        it.codePadY = b.fenced ? lineHeight : kCodePad;
+        it.codePadY = b.fenced ? std::max(kCodePad, lineHeight * 0.7f) : kCodePad;
         if (!b.code.empty()) h = std::max(h, lineHeight);
-        it.h = h + it.codePadY * 2;
+        it.h = h + it.codePadY * 2.f;
         it.x = x;
         it.w = w;
         return it;
     }
 
     IDWriteTextFormat* fmt = app.fmtBody.get();
-    if (b.kind == BKind::Heading) {
-        int lv = b.level < 1 ? 1 : (b.level > 6 ? 6 : b.level);
-        fmt = app.fmtHead[lv - 1].get();
-    }
+    if (b.kind == BKind::Heading)
+        fmt = app.fmtHead[std::clamp(b.level, 1, 6) - 1].get();
     it.tl = makeLayout(app, b.runs, fmt, w);
     FLOAT lineHeight = 0.f;
     DWRITE_LINE_SPACING_METHOD method;
@@ -248,15 +251,13 @@ Item layoutBlock(App& app, const Block& b, float y, float cx, float cw) {
     it.w = w;
 
     if (b.continuation) return it;
-    if (b.task || b.kind == BKind::Bullet) {
+    if (b.task || b.kind == BKind::Bullet)
         it.marker = b.task ? L"[]" : L"\u2022";
-    } else if (b.kind == BKind::Ordered) {
+    else if (b.kind == BKind::Ordered)
         it.marker = std::to_wstring(b.number) + L".";
-    }
     return it;
 }
 
-// Shift cached geometry when editing adds or removes real visual rows.
 void shiftItem(Item& item, float distance) {
     item.y += distance;
     for (float& y : item.rowY) y += distance;
@@ -284,6 +285,83 @@ float blockEnd(const Item& item, const Block& block) {
     return item.y + item.h + gapAfter(block);
 }
 
+bool inlineBlock(BKind kind) {
+    return kind == BKind::Para || kind == BKind::Heading || kind == BKind::Quote ||
+           kind == BKind::Bullet || kind == BKind::Ordered;
+}
+
+bool isSpace(wchar_t ch) { return ch == L' ' || ch == L'\t'; }
+
+size_t markdownPrefix(std::wstring_view line, BKind& kind, int& level) {
+    size_t pos = 0;
+    auto skipSpace = [&] { while (pos < line.size() && isSpace(line[pos])) ++pos; };
+    skipSpace();
+    while (pos < line.size() && line[pos] == L'>') {
+        ++pos;
+        skipSpace();
+    }
+    auto boundary = [&](size_t at) { return at == line.size() || isSpace(line[at]); };
+    const size_t marker = pos;
+    while (pos < line.size() && line[pos] >= L'0' && line[pos] <= L'9') ++pos;
+    const bool ordered = pos > marker && pos - marker <= 9 && pos < line.size() &&
+                         (line[pos] == L'.' || line[pos] == L')');
+    const bool bullet = pos == marker && pos < line.size() &&
+                        (line[pos] == L'-' || line[pos] == L'+' || line[pos] == L'*');
+    if ((ordered || bullet) && boundary(pos + 1)) {
+        kind = ordered ? BKind::Ordered : BKind::Bullet;
+        ++pos;
+        skipSpace();
+        if (pos + 3 <= line.size() && line[pos] == L'[' && line[pos + 2] == L']' &&
+            (line[pos + 1] == L' ' || line[pos + 1] == L'x' || line[pos + 1] == L'X') &&
+            boundary(pos + 3)) {
+            pos += 3;
+            skipSpace();
+        }
+    } else {
+        pos = marker;
+    }
+
+    const size_t heading = pos;
+    while (pos < line.size() && line[pos] == L'#') ++pos;
+    if (pos > heading && pos - heading <= 6 && boundary(pos)) {
+        kind = BKind::Heading;
+        level = (int)(pos - heading);
+        skipSpace();
+        return pos;
+    }
+    return heading;
+}
+
+void styleMarkdown(App& app, IDWriteTextLayout* layout, const std::vector<SourceStyle>& styles,
+                   UINT32 offset, UINT32 length) {
+    if (!layout) return;
+    auto mute = [&](UINT32 from, UINT32 to) {
+        if (from < to) layout->SetDrawingEffect(app.brMuted.get(), {from, to - from});
+    };
+    UINT32 styledEnd = 0;
+    for (const auto& styled : styles) {
+        const UINT32 end = styled.start + styled.length;
+        if (end <= offset) continue;
+        const UINT32 start = std::max(styled.start, offset) - offset;
+        const DWRITE_TEXT_RANGE range = {start, end - offset - start};
+        mute(styledEnd, start);
+        if (styled.bold) layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+        if (styled.italic) layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+        if (styled.strike) layout->SetStrikethrough(TRUE, range);
+        if (styled.code) {
+            layout->SetFontFamilyName(L"Consolas", range);
+            layout->SetFontSize(app.codeSpanSize, range);
+            layout->SetDrawingEffect(app.brCodeText.get(), range);
+        }
+        if (styled.link) {
+            layout->SetDrawingEffect(app.brText.get(), range);
+            layout->SetUnderline(TRUE, range);
+        }
+        styledEnd = end - offset;
+    }
+    mute(styledEnd, length);
+}
+
 }  // namespace
 
 void clearPreviewLayout(App& app) {
@@ -298,9 +376,9 @@ void layoutReset(App& app) {
     Tab& tab = app.tab();
     tab.lay = {};
     tab.lay.blockY.assign(tab.doc.blocks.size(), 0.f);
-    tab.lay.contentH = kMarginTop;
+    tab.lay.contentH = marginTop(app);
     tab.lay.done = tab.doc.blocks.empty();
-    tab.layoutWidth = app.contentRight();
+    tab.layoutWidth = app.contentRight() - app.contentLeft() + (app.showToolbar ? 0.25f : 0.f);
 }
 
 void updateDocumentLayout(App& app, Doc doc) {
@@ -325,14 +403,11 @@ void updateDocumentLayout(App& app, Doc doc) {
 
     const float oldHeight = layout.contentH;
     const int anchor = blockAtScroll(app);
-    const float anchorOffset = tab.scrollY -
-        (layout.next ? layout.blockY[(size_t)anchor] : 0.f);
+    const float anchorOffset = tab.scrollY - (layout.next ? layout.blockY[(size_t)anchor] : 0.f);
     const size_t oldNext = layout.next;
     const size_t kept = std::min(first, oldNext);
     const size_t changed = newEnd - first;
 
-    // Reuse the already measured suffix. Large insertions go through the normal
-    // layout budget to keep the message loop responsive.
     std::vector<Item> suffix;
     if (first < oldNext && changed <= 32 && oldEnd < oldNext) {
         suffix.reserve(oldNext - oldEnd);
@@ -342,7 +417,7 @@ void updateDocumentLayout(App& app, Doc doc) {
     layout.items.resize(kept);
     layout.blockY.resize(after.size());
     layout.next = kept;
-    layout.contentH = kept ? blockEnd(layout.items.back(), after[kept - 1]) : kMarginTop;
+    layout.contentH = kept ? blockEnd(layout.items.back(), after[kept - 1]) : marginTop(app);
     if (kept == first && changed <= 32) {
         const float width = contentW(app), x = contentX(app);
         for (size_t i = first; i < newEnd; ++i) {
@@ -371,8 +446,7 @@ void updateDocumentLayout(App& app, Doc doc) {
         return (int)first;
     };
     if (tab.pendingBlock >= 0) {
-        tab.pendingBlock = after.empty() ? -1 :
-            std::min(updatedIndex(tab.pendingBlock), (int)after.size() - 1);
+        tab.pendingBlock = after.empty() ? -1 : std::min(updatedIndex(tab.pendingBlock), (int)after.size() - 1);
     } else if (oldNext && anchorOffset >= 0.f && !after.empty()) {
         const int updated = std::min(updatedIndex(anchor), (int)after.size() - 1);
         if (updated < (int)layout.next) tab.scrollY = layout.blockY[(size_t)updated] + anchorOffset;
@@ -393,121 +467,26 @@ int blockAtScroll(const App& app) {
 
 void reflowAnchor(App& app) {
     Tab& tab = app.tab();
+    if (tab.pendingBlock < 0 && tab.scrollY <= 1.f) {
+        layoutReset(app);
+        tab.scrollY = 0.f;
+        ensureLayoutForView(app);
+        return;
+    }
     const int anchor = tab.pendingBlock >= 0 ? tab.pendingBlock : blockAtScroll(app);
-    const float offset = tab.pendingBlock >= 0 ? tab.pendingOffset :
-                         (tab.lay.next ? tab.scrollY - tab.lay.blockY[(size_t)anchor] : 0.f);
+    const float offset = tab.pendingBlock >= 0 ? tab.pendingOffset
+                       : (tab.lay.next ? tab.scrollY - tab.lay.blockY[(size_t)anchor] : 0.f);
     layoutReset(app);
     if (!tab.doc.blocks.empty()) scrollToBlock(app, anchor, offset);
     else ensureLayoutForView(app);
 }
-
-
-namespace {
-
-bool inlineBlock(BKind kind) {
-    return kind == BKind::Para || kind == BKind::Heading || kind == BKind::Quote ||
-           kind == BKind::Bullet || kind == BKind::Ordered;
-}
-
-bool space(wchar_t ch) { return ch == L' ' || ch == L'\t'; }
-
-size_t markdownPrefix(std::wstring_view line, BKind& kind, int& level) {
-    size_t pos = 0;
-    auto skipSpace = [&] { while (pos < line.size() && space(line[pos])) ++pos; };
-    skipSpace();
-    while (pos < line.size() && line[pos] == L'>') {
-        ++pos;
-        skipSpace();
-    }
-    auto boundary = [&](size_t at) { return at == line.size() || space(line[at]); };
-    const size_t marker = pos;
-    while (pos < line.size() && line[pos] >= L'0' && line[pos] <= L'9') ++pos;
-    const bool ordered = pos > marker && pos - marker <= 9 && pos < line.size() &&
-                         (line[pos] == L'.' || line[pos] == L')');
-    const bool bullet = pos == marker && pos < line.size() &&
-                        (line[pos] == L'-' || line[pos] == L'+' || line[pos] == L'*');
-    if ((ordered || bullet) && boundary(pos + 1)) {
-        kind = ordered ? BKind::Ordered : BKind::Bullet;
-        ++pos;
-        skipSpace();
-        if (pos + 3 <= line.size() && line[pos] == L'[' && line[pos + 2] == L']' &&
-            (line[pos + 1] == L' ' || line[pos + 1] == L'x' || line[pos + 1] == L'X') &&
-            boundary(pos + 3)) {
-            pos += 3;
-            skipSpace();
-        }
-    } else pos = marker;
-
-    const size_t heading = pos;
-    while (pos < line.size() && line[pos] == L'#') ++pos;
-    if (pos > heading && pos - heading <= 6 && boundary(pos)) {
-        kind = BKind::Heading;
-        level = (int)(pos - heading);
-        skipSpace();
-        return pos;
-    }
-    return heading;
-}
-
-void styleMarkdown(App& app, IDWriteTextLayout* layout, const std::vector<SourceStyle>& styles,
-                   UINT32 offset, UINT32 length) {
-    if (!layout) return;
-    auto mute = [&](UINT32 from, UINT32 to) {
-        if (from >= to) return;
-        layout->SetDrawingEffect(app.brMuted.get(), {from, to - from});
-    };
-    UINT32 styledEnd = 0;
-    for (const auto& styled : styles) {
-        const UINT32 end = styled.start + styled.length;
-        if (end <= offset) continue;
-        const UINT32 start = std::max(styled.start, offset) - offset;
-        const DWRITE_TEXT_RANGE range = {start, end - offset - start};
-        mute(styledEnd, start);
-        if (styled.bold) layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
-        if (styled.italic) layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
-        if (styled.strike) layout->SetStrikethrough(TRUE, range);
-        if (styled.code) {
-            layout->SetFontFamilyName(L"Consolas", range);
-            layout->SetFontSize(app.codeSpanSize, range);
-            layout->SetDrawingEffect(app.brCodeText.get(), range);
-        }
-        if (styled.link) {
-            layout->SetDrawingEffect(app.brLink.get(), range);
-            layout->SetUnderline(TRUE, range);
-        }
-        styledEnd = end - offset;
-    }
-    mute(styledEnd, length);
-}
-
-void fitEditorRows(IDWriteTextLayout* text, float height, float width) {
-    if (layoutHeight(text) <= height + 0.1f) return;
-
-    // Extra Markdown syntax can take the wrapped text past its preview height.
-    // Keep the block in place and give that syntax room inside the editor.
-    text->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    DWRITE_TEXT_METRICS metrics = {};
-    text->GetMetrics(&metrics);
-    if (metrics.height > height + 0.1f || metrics.lineCount <= 1) return;
-
-    float low = width, high = std::max(width, metrics.widthIncludingTrailingWhitespace + 1.f);
-    text->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    for (int i = 0; i < 16 && high - low > 1.f; ++i) {
-        const float trial = (high + low) * 0.5f;
-        text->SetMaxWidth(trial);
-        if (layoutHeight(text) > height + 0.1f) low = trial;
-        else high = trial;
-    }
-    text->SetMaxWidth(high);
-}
-
-}  // namespace
 
 void layoutPreviewEditor(App& app) {
     Tab& tab = app.tab();
     Layout& layout = tab.lay;
     if (tab.editFirst < 0) return;
     clearPreviewLayout(app);
+
     const int index = blockForLine(tab.doc, tab.editFirst);
     const Block* original = index < (int)tab.doc.blocks.size() ? &tab.doc.blocks[(size_t)index] : nullptr;
     const bool replaces = original && original->firstLine <= tab.editFirst;
@@ -520,14 +499,15 @@ void layoutPreviewEditor(App& app) {
         if (line > tab.editFirst) raw += L'\n';
         raw += tab.ed.line(line);
     }
+
     Doc local;
     std::vector<SourceStyle> styles;
-    // Standalone parsing of a nested item needs its container indentation removed.
     const size_t nonSpace = raw.find_first_not_of(L" \t");
     size_t removed = base && inlineBlock(base->kind) && nonSpace != std::wstring::npos &&
                      nonSpace >= 4 ? nonSpace : 0;
     parseText(raw.substr(removed), local, &styles);
     for (auto& style : styles) style.start += (UINT32)removed;
+
     BKind kind = base ? base->kind : BKind::Para;
     int level = base ? original->level : 0;
     const size_t firstBreak = raw.find(L'\n');
@@ -539,18 +519,16 @@ void layoutPreviewEditor(App& app) {
         kind = markerKind;
         level = markerLevel;
     }
+
     auto* format = app.fmtBody.get();
-    if (kind == BKind::Heading)
-        format = app.fmtHead[std::clamp(level, 1, 6) - 1].get();
-    else if (kind == BKind::Code)
-        format = app.fmtCode.get();
+    if (kind == BKind::Heading) format = app.fmtHead[std::clamp(level, 1, 6) - 1].get();
+    else if (kind == BKind::Code) format = app.fmtCode.get();
 
     const bool list = kind == BKind::Bullet || kind == BKind::Ordered;
-    // Headings use a single layout so the visible hashes sit on the baseline
-    // with the title, and wrapped lines start at the heading's left edge.
     const bool hangingIndent = list || (base && base->quoteDepth > 0 && kind != BKind::Heading);
     auto& edit = layout.edit;
-    edit.x = base ? base->x : left + (list ? 20.f : 0.f);
+    edit.x = base ? base->x : left + (list ? 22.f : 0.f);
+
     UINT32 prefix = 0;
     if (hangingIndent && markerEnd) {
         app.dwrite->CreateTextLayout(raw.data(), markerEnd, format, 10000.f, 100.f, edit.prefix.put());
@@ -558,14 +536,17 @@ void layoutPreviewEditor(App& app) {
             edit.prefix->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             DWRITE_TEXT_METRICS metrics = {};
             edit.prefix->GetMetrics(&metrics);
-            const float prefixX = std::max(2.f, edit.x - metrics.widthIncludingTrailingWhitespace);
+            const float prefixX = std::max(app.contentLeft() + 12.f,
+                                           edit.x - metrics.widthIncludingTrailingWhitespace);
             const float bodyX = prefixX + metrics.widthIncludingTrailingWhitespace;
-            if (bodyX <= app.contentRight() - 40.f) {
+            if (bodyX <= app.contentRight() - 60.f) {
                 prefix = markerEnd;
                 edit.prefixX = prefixX;
                 edit.x = bodyX;
                 edit.prefix->SetDrawingEffect(app.brMuted.get(), {0, prefix});
-            } else edit.prefix.reset();
+            } else {
+                edit.prefix.reset();
+            }
         }
     }
     std::wstring display = raw.substr(prefix);
@@ -573,24 +554,34 @@ void layoutPreviewEditor(App& app) {
     edit.block = index;
     edit.replacesBlock = replaces;
     edit.prefixLength = prefix;
-    edit.y = base ? base->y : index < (int)layout.next ? layout.blockY[(size_t)index]
-             : layout.contentH - (layout.next ? kMarginBottom : 0.f);
+    edit.y = base ? base->y
+           : (index < (int)layout.next ? layout.blockY[(size_t)index]
+              : layout.contentH - (layout.next ? kMarginBottom : 0.f));
     if (base && kind == BKind::Rule) edit.y -= 9.f;
     if (base && kind == BKind::Code) {
         edit.x += kCodePad;
         if (!original->fenced) edit.y += base->codePadY;
     }
-    float textWidth = base ? base->w + base->x - edit.x : width - (edit.x - left);
+
+    // Always wrap naturally inside the preview column width so long paragraphs never stretch into one line.
+    float textWidth = base ? (base->w + base->x - edit.x) : (width - (edit.x - left));
     if (kind == BKind::Code) textWidth -= kCodePad;
     if (kind == BKind::Rule || kind == BKind::Image) textWidth = width;
-    textWidth = std::max(20.f, textWidth);
+    textWidth = std::max(80.f, std::min(textWidth, app.contentRight() - 18.f - edit.x));
+    edit.w = textWidth;
+
     app.dwrite->CreateTextLayout(display.data(), (UINT32)display.size(), format,
                                  textWidth, 100000.f, edit.text.put());
-    styleMarkdown(app, edit.text.get(), styles, prefix, (UINT32)display.size());
+    if (edit.text) {
+        edit.text->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        styleMarkdown(app, edit.text.get(), styles, prefix, (UINT32)display.size());
+    }
+
     FLOAT lineHeight = 0.f, baseline = 0.f;
     DWRITE_LINE_SPACING_METHOD method;
     format->GetLineSpacing(&method, &lineHeight, &baseline);
     edit.lineHeight = lineHeight;
+
     float reservedBottom = edit.y;
     if (base) {
         reservedBottom = base->y + base->h;
@@ -598,13 +589,7 @@ void layoutPreviewEditor(App& app) {
     } else if (index == (int)layout.next && layout.done && layout.next) {
         reservedBottom = layout.contentH;
     }
-    if (edit.text) {
-        if (base) fitEditorRows(edit.text.get(), reservedBottom - edit.y, textWidth);
-        DWRITE_TEXT_METRICS metrics = {};
-        edit.text->GetMetrics(&metrics);
-        edit.maxScrollX = std::max(0.f, metrics.widthIncludingTrailingWhitespace + 2.f -
-                                         (app.contentRight() - 14.f - edit.x));
-    }
+
     edit.h = std::max(lineHeight, layoutHeight(edit.text.get()));
     const float extra = edit.y + edit.h - reservedBottom;
     edit.extra = extra > 0.1f ? extra : 0.f;

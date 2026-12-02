@@ -16,8 +16,6 @@ struct FileStamp {
     bool operator==(const FileStamp&) const = default;
 };
 
-// Caret / selection inside the source buffer. Positions are (line, col) with
-// col counted in UTF-16 units.
 struct Pos {
     int line = 0, col = 0;
     bool operator==(const Pos& o) const { return line == o.line && col == o.col; }
@@ -29,12 +27,11 @@ struct Editor {
     std::vector<std::wstring> lines{std::wstring()};
     Pos caret;
     Pos anchor;
-    float scrollX = 0.f;
-    int firstLine = 0;      // vertical scroll in lines
-    int goalCol = -1;       // keeps the column when moving through short lines
+    int goalCol = -1;
+    float goalX = -1.f;
+    uint64_t version = 1;
     bool modified = false;
 
-    // Undo: whole-buffer snapshots, coalesced while typing.
     struct Snapshot {
         std::vector<std::wstring> lines;
         Pos caret, anchor;
@@ -52,6 +49,7 @@ struct Editor {
     int lineCount() const { return (int)lines.size(); }
     std::wstring text() const;
     void setText(const std::wstring& s);
+    void touch() { ++version; modified = true; }
 
     void snapshot(uint64_t now);
     bool undoStep();
@@ -71,20 +69,38 @@ struct Editor {
     void deleteSelection();
     std::wstring selectedText() const;
 
-    // Markdown helpers used by the toolbar; they wrap or prefix the selection.
     void wrapSelection(const std::wstring& before, const std::wstring& after);
     void prefixLines(const std::wstring& prefix);
     Pos indexToPos(size_t idx) const;
     size_t posToIndex(Pos p) const;
 };
 
+struct SourceLayout {
+    float wrapWidth = -1.f;
+    uint64_t version = 0;
+    std::vector<int> rows;
+    std::vector<float> lineY;
+    float totalH = 0.f;
+    int cacheFirst = 0;
+    std::vector<ComPtr<IDWriteTextLayout>> cache;
+
+    void invalidate() {
+        wrapWidth = -1.f;
+        version = 0;
+        cache.clear();
+        cacheFirst = 0;
+    }
+};
+
 struct Tab {
     Doc doc;
     Layout lay;
+    SourceLayout src;
     std::vector<TocEntry> toc;
 
     Mode mode = Mode::Preview;
     float scrollY = 0.f;
+    float srcScrollY = 0.f;
     Editor ed;
 
     std::wstring path, name;
@@ -99,4 +115,5 @@ struct Tab {
     int pendingBlock = -1;
     float pendingOffset = 0.f;
     float layoutWidth = -1.f;
+    int charCount = 0;
 };

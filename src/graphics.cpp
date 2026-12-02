@@ -3,20 +3,42 @@
 #include <algorithm>
 #include <cmath>
 
-void srcDraw(App& app);
-
 namespace {
 
+constexpr float kTocHeaderH = 42.f;
+constexpr float kTocItemH = 28.f;
+constexpr float kTocBottomPad = 10.f;
+
 ComPtr<IDWriteTextFormat> makeFormat(App& app, const wchar_t* family, float size,
-                                     DWRITE_FONT_WEIGHT weight, float lineMul) {
+                                     DWRITE_FONT_WEIGHT weight, float lineMul,
+                                     DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL) {
     ComPtr<IDWriteTextFormat> f;
-    if (FAILED(app.dwrite->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+    if (FAILED(app.dwrite->CreateTextFormat(family, nullptr, weight, style,
                                             DWRITE_FONT_STRETCH_NORMAL, size, L"", f.put())))
         return f;
     f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     f->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * lineMul, size * lineMul * 0.78f);
     f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     return f;
+}
+
+void setSingleLineEllipsis(App& app, IDWriteTextFormat* f,
+                           DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
+    if (!f) return;
+    f->SetTextAlignment(align);
+    f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    ComPtr<IDWriteInlineObject> ellipsis;
+    DWRITE_TRIMMING tr = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+    if (SUCCEEDED(app.dwrite->CreateEllipsisTrimmingSign(f, ellipsis.put())))
+        f->SetTrimming(&tr, ellipsis.get());
+}
+
+void setIconFormat(IDWriteTextFormat* f) {
+    if (!f) return;
+    f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 }
 
 void drawFindMatch(App& app, int block, int cell, IDWriteTextLayout* layout, D2D1_POINT_2F p) {
@@ -29,9 +51,12 @@ void drawFindMatch(App& app, int block, int cell, IDWriteTextLayout* layout, D2D
     if (!count) return;
     std::vector<DWRITE_HIT_TEST_METRICS> hits(count);
     if (FAILED(layout->HitTestTextRange(offset, length, p.x, p.y, hits.data(), count, &count))) return;
-    for (const auto& hit : hits)
-        app.rt->FillRectangle(rect(hit.left, hit.top, hit.left + hit.width, hit.top + hit.height),
-                              app.brHilite.get());
+    for (const auto& hit : hits) {
+        D2D1_ROUNDED_RECT rr = {rect(hit.left - 1.f, hit.top, hit.left + hit.width + 1.f, hit.top + hit.height),
+                                3.f, 3.f};
+        app.rt->FillRoundedRectangle(rr, app.brHilite.get());
+        app.rt->DrawRoundedRectangle(rr, app.brHiliteBorder.get(), 1.f);
+    }
 }
 
 void drawText(App& app, const Item& it) {
@@ -43,73 +68,91 @@ void drawText(App& app, const Item& it) {
 
 void drawMarker(App& app, const Item& it) {
     if (it.marker.empty() || !it.tl) return;
-
     if (it.marker == L"[]") {
-        float s = 11.f;
+        float s = 12.f;
         float x = it.x - 21.f;
-        float y = it.y + it.baseline - 9.f;
-        D2D1_RECT_F box = rect(x, y, x + s, y + s);
-        app.rt->DrawRoundedRectangle(D2D1_ROUNDED_RECT{box, 2.5f, 2.5f}, app.brMuted.get(), 1.2f);
-        if (app.hasTab()) {
-            const Tab& t = app.tab();
-            if (it.blockIndex >= 0 && (size_t)it.blockIndex < t.doc.blocks.size()) {
-                if (t.doc.blocks[(size_t)it.blockIndex].checked) {
-                    app.rt->DrawLine(D2D1_POINT_2F{x + 2.5f, y + 5.5f},
-                                     D2D1_POINT_2F{x + 4.5f, y + 8.f}, app.brAccent.get(), 1.6f);
-                    app.rt->DrawLine(D2D1_POINT_2F{x + 4.5f, y + 8.f},
-                                     D2D1_POINT_2F{x + 8.5f, y + 2.5f}, app.brAccent.get(), 1.6f);
-                }
-            }
+        float y = it.y + it.baseline - 9.5f;
+        D2D1_ROUNDED_RECT box = {rect(x, y, x + s, y + s), 3.f, 3.f};
+        bool checked = app.hasTab() && it.blockIndex >= 0 &&
+                       (size_t)it.blockIndex < app.tab().doc.blocks.size() &&
+                       app.tab().doc.blocks[(size_t)it.blockIndex].checked;
+        if (checked) {
+            app.rt->FillRoundedRectangle(box, app.brSurface.get());
+            app.rt->DrawRoundedRectangle(box, app.brText.get(), 1.1f);
+            app.rt->DrawLine({x + 2.8f, y + 6.f}, {x + 5.f, y + 8.5f}, app.brText.get(), 1.5f);
+            app.rt->DrawLine({x + 5.f, y + 8.5f}, {x + 9.2f, y + 3.2f}, app.brText.get(), 1.5f);
+        } else {
+            app.rt->DrawRoundedRectangle(box, app.brFaint.get(), 1.2f);
         }
         return;
     }
 
     const float markerWidth = std::max(19.f, 9.f * (float)it.marker.size());
-    D2D1_RECT_F rc = rect(it.x - 7.f - markerWidth, it.y + it.baseline - 20.f, it.x - 7.f,
-                          it.y + it.baseline + 6.f);
-    IDWriteTextFormat* fmt = app.fmtMarkerRight.get();
-    app.rt->DrawText(it.marker.c_str(), (UINT32)it.marker.size(), fmt, rc, app.brMuted.get(),
-                     D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    D2D1_RECT_F rc = rect(it.x - 7.f - markerWidth, it.y + it.baseline - 20.f,
+                          it.x - 7.f, it.y + it.baseline + 6.f);
+    app.rt->DrawText(it.marker.c_str(), (UINT32)it.marker.size(), app.fmtMarkerRight.get(),
+                     rc, app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
+
+struct RoundedClip {
+    ID2D1RenderTarget* rt = nullptr;
+    ComPtr<ID2D1Layer> layer;
+    bool active = false;
+
+    RoundedClip(App& app, const D2D1_ROUNDED_RECT& rr) : rt(app.rt.get()) {
+        ComPtr<ID2D1RoundedRectangleGeometry> geom;
+        if (SUCCEEDED(app.d2d->CreateRoundedRectangleGeometry(rr, geom.put())) &&
+            SUCCEEDED(rt->CreateLayer(nullptr, layer.put()))) {
+            D2D1_LAYER_PARAMETERS params = D2D1::LayerParameters(
+                rr.rect, geom.get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                D2D1::IdentityMatrix(), 1.f, nullptr,
+                D2D1_LAYER_OPTIONS_INITIALIZE_FOR_CLEARTYPE);
+            rt->PushLayer(&params, layer.get());
+            active = true;
+        }
+    }
+    ~RoundedClip() {
+        if (active) rt->PopLayer();
+    }
+};
 
 void drawTable(App& app, const Item& it) {
     if (!it.rows || !it.cols) return;
     float left = it.colX[0];
     float right = it.colX[it.cols - 1] + it.colW[it.cols - 1];
     float bottom = it.rowY[it.rows - 1] + it.rowH[it.rows - 1];
+    D2D1_ROUNDED_RECT outer = {rect(left, it.y, right, bottom), 10.f, 10.f};
 
-    if (it.headerRows > 0) {
-        float hb = it.rowY[it.headerRows - 1] + it.rowH[it.headerRows - 1];
-        app.rt->FillRectangle(rect(left, it.y, right, hb), app.brTableHead.get());
-    }
-    for (int r = 0; r < it.rows; ++r) {
-        float ty = it.rowY[r] + it.rowH[r];
-        app.rt->FillRectangle(rect(left, ty, right, ty + 1.f), app.brTableLine.get());
-    }
-    app.rt->FillRectangle(rect(left, it.y, right, it.y + 1.f), app.brTableLine.get());
-    for (int c = 0; c <= it.cols; ++c) {
-        float x = (c == it.cols) ? right : it.colX[c];
-        app.rt->FillRectangle(rect(x, it.y, x + 1.f, bottom), app.brTableLine.get());
-    }
-    for (int r = 0; r < it.rows; ++r) {
-        for (int c = 0; c < it.cols; ++c) {
-            auto& tl = it.cells[(size_t)r * (size_t)it.cols + (size_t)c];
-            if (!tl) continue;
-            D2D1_POINT_2F pt = {it.colX[c] + 10.f, it.rowY[r] + 10.f};
-            drawFindMatch(app, it.blockIndex, r * it.cols + c, tl.get(), pt);
-            app.rt->DrawTextLayout(pt, tl.get(), app.brText.get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
+    {
+        RoundedClip clip(app, outer);
+        app.rt->FillRectangle(outer.rect, app.brBg.get());
+        if (it.headerRows > 0) {
+            float hb = it.rowY[it.headerRows - 1] + it.rowH[it.headerRows - 1];
+            app.rt->FillRectangle(rect(left, it.y, right, hb), app.brTableHead.get());
+        }
+        for (int r = 0; r < it.rows - 1; ++r) {
+            float ty = it.rowY[r] + it.rowH[r];
+            app.rt->FillRectangle(rect(left, ty, right, ty + 1.f), app.brTableLine.get());
+        }
+        for (int r = 0; r < it.rows; ++r) {
+            for (int c = 0; c < it.cols; ++c) {
+                auto& tl = it.cells[(size_t)r * (size_t)it.cols + (size_t)c];
+                if (!tl) continue;
+                D2D1_POINT_2F pt = {it.colX[c] + 10.f, it.rowY[r] + 10.f};
+                drawFindMatch(app, it.blockIndex, r * it.cols + c, tl.get(), pt);
+                app.rt->DrawTextLayout(pt, tl.get(), app.brText.get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
         }
     }
+    app.rt->DrawRoundedRectangle(outer, app.brTableLine.get(), 1.f);
 }
 
 void drawCode(App& app, const Item& it, bool showText = true) {
-    D2D1_ROUNDED_RECT rr;
-    rr.rect = rect(it.x, it.y, it.x + it.w, it.y + it.h);
-    rr.radiusX = 6.f;
-    rr.radiusY = 6.f;
+    D2D1_ROUNDED_RECT rr = {rect(it.x, it.y, it.x + it.w, it.y + it.h), 10.f, 10.f};
     app.rt->FillRoundedRectangle(rr, app.brCodeBg.get());
+    app.rt->DrawRoundedRectangle(rr, app.brBorder.get(), 1.f);
     if (showText && it.tl) {
-        D2D1_POINT_2F pt = {it.x + 12.f, it.y + it.codePadY};
+        D2D1_POINT_2F pt = {it.x + 14.f, it.y + it.codePadY};
         drawFindMatch(app, it.blockIndex, -1, it.tl.get(), pt);
         app.rt->DrawTextLayout(pt, it.tl.get(), app.brCodeText.get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
@@ -118,7 +161,7 @@ void drawCode(App& app, const Item& it, bool showText = true) {
 void drawItem(App& app, const Item& it) {
     switch (it.kind) {
     case BKind::Rule:
-        app.rt->FillRectangle(rect(it.x, it.y, it.x + it.w, it.y + 1.f), app.brRule.get());
+        app.rt->FillRectangle(rect(it.x, it.y, it.x + it.w, it.y + 1.f), app.brBorder.get());
         return;
     case BKind::Table:
         drawTable(app, it);
@@ -130,13 +173,113 @@ void drawItem(App& app, const Item& it) {
         drawImageBlock(app, it, it.imgPath);
         return;
     default:
-        if (it.quoteDepth > 0)
-            app.rt->FillRectangle(rect(it.x - 12.f, it.y, it.x - 9.f, it.y + it.h),
-                                  app.brQuote.get());
+        if (it.quoteDepth > 0) {
+            D2D1_ROUNDED_RECT bar = {rect(it.x - 13.f, it.y + 2.f, it.x - 10.f, it.y + it.h - 2.f), 1.5f, 1.5f};
+            app.rt->FillRoundedRectangle(bar, app.brQuote.get());
+        }
         drawText(app, it);
         drawMarker(app, it);
         return;
     }
+}
+
+int currentOutlineIndex(const App& app) {
+    const Tab& tab = app.tab();
+    if (tab.toc.empty()) return -1;
+    int cur = -1;
+    if (tab.mode == Mode::Source) {
+        int top = srcTopLine(const_cast<App&>(app));
+        for (int i = 0; i < (int)tab.toc.size(); ++i) {
+            int bi = tab.toc[(size_t)i].blockIndex;
+            if (bi >= 0 && bi < (int)tab.doc.blocks.size() &&
+                tab.doc.blocks[(size_t)bi].firstLine <= top + 2)
+                cur = i;
+            else break;
+        }
+        return cur;
+    }
+    const float threshold = tab.scrollY + app.toolbarInset() + 64.f;
+    for (int i = 0; i < (int)tab.toc.size(); ++i) {
+        size_t b = (size_t)tab.toc[i].blockIndex;
+        if (b >= tab.lay.blockY.size()) break;
+        if (tab.lay.blockY[b] <= threshold) cur = i;
+        else break;
+    }
+    return cur;
+}
+
+void clampOutlineScroll(App& app) {
+    float listH = std::max(0.f, app.viewH() - kTocHeaderH - kTocBottomPad);
+    float total = (float)app.tab().toc.size() * kTocItemH;
+    app.outlineScroll = std::clamp(app.outlineScroll, 0.f, std::max(0.f, total - listH));
+}
+
+void followOutline(App& app) {
+    int cur = currentOutlineIndex(app);
+    if (cur < 0) return;
+    float listH = std::max(0.f, app.viewH() - kTocHeaderH - kTocBottomPad);
+    float top = (float)cur * kTocItemH - app.outlineScroll;
+    if (top < 0.f) app.outlineScroll = (float)cur * kTocItemH;
+    else if (top + kTocItemH > listH) app.outlineScroll = (float)cur * kTocItemH + kTocItemH - listH;
+    clampOutlineScroll(app);
+}
+
+void drawOutline(App& app) {
+    D2D1_RECT_F card = app.outlineCardRect();
+    if (card.right - card.left < 40.f) return;
+
+    D2D1_ROUNDED_RECT rr = {card, App::kCardRadius, App::kCardRadius};
+
+    // Subtle iPadOS-style resize handle on sash hover/drag
+    if (app.hoverSash || app.dragOutline) {
+        float sx = app.contentRight() + App::kSashGap * 0.5f;
+        float sy = (card.top + card.bottom) * 0.5f;
+        app.rt->FillRoundedRectangle({rect(sx - 1.5f, sy - 20.f, sx + 1.5f, sy + 20.f), 1.5f, 1.5f},
+                                     app.brFaint.get());
+    }
+
+    {
+        RoundedClip clip(app, rr);
+        app.rt->FillRectangle(card, app.brPanel.get());
+
+        app.rt->DrawText(L"大纲", 2, app.fmtTabActive.get(),
+                         rect(card.left + 16.f, card.top + 8.f, card.right - 14.f, card.top + kTocHeaderH - 4.f),
+                         app.brText.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        if (app.tab().toc.empty()) {
+            app.rt->DrawText(L"没有标题", 4, app.fmtToc.get(),
+                             rect(card.left + 16.f, card.top + kTocHeaderH, card.right - 14.f,
+                                  card.top + kTocHeaderH + kTocItemH),
+                             app.brFaint.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else {
+            app.rt->PushAxisAlignedClip(rect(card.left, card.top + kTocHeaderH, card.right, card.bottom - 6.f),
+                                        D2D1_ANTIALIAS_MODE_ALIASED);
+            followOutline(app);
+            int cur = currentOutlineIndex(app);
+            for (int i = 0; i < (int)app.tab().toc.size(); ++i) {
+                float top = 0.f, bottom = 0.f;
+                outlineEntryRect(app, i, &top, &bottom);
+                if (bottom < card.top + kTocHeaderH) continue;
+                if (top > card.bottom) break;
+                int level = app.tab().toc[(size_t)i].level;
+                float indent = 16.f + (float)(level - 1) * 12.f;
+                if (i == cur) {
+                    app.rt->FillRoundedRectangle(
+                        {rect(card.left + 8.f, top + 1.f, card.right - 8.f, bottom - 1.f), 7.f, 7.f},
+                        app.brSurface.get());
+                }
+                float textLeft = std::min(card.left + indent, card.right - 24.f);
+                app.rt->DrawText(app.tab().toc[(size_t)i].text.c_str(),
+                                 (UINT32)app.tab().toc[(size_t)i].text.size(),
+                                 i == cur ? app.fmtTocActive.get() : app.fmtToc.get(),
+                                 rect(textLeft, top, card.right - 12.f, bottom),
+                                 i == cur ? app.brText.get() : (level <= 2 ? app.brMuted.get() : app.brFaint.get()),
+                                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            app.rt->PopAxisAlignedClip();
+        }
+    }
+    app.rt->DrawRoundedRectangle(rr, app.brBorder.get(), 1.f);
 }
 
 }  // namespace
@@ -150,123 +293,87 @@ bool initGraphics(App& app) {
                                    (IUnknown**)app.dwrite.putUnk())))
         return false;
 
-    app.fmtBody = makeFormat(app, L"Segoe UI", 16.f, DWRITE_FONT_WEIGHT_NORMAL, 1.62f);
-    app.fmtHead[0] = makeFormat(app, L"Segoe UI", 30.f, DWRITE_FONT_WEIGHT_BOLD, 1.30f);
-    app.fmtHead[1] = makeFormat(app, L"Segoe UI", 23.f, DWRITE_FONT_WEIGHT_BOLD, 1.35f);
-    app.fmtHead[2] = makeFormat(app, L"Segoe UI", 19.f, DWRITE_FONT_WEIGHT_BOLD, 1.40f);
-    app.fmtHead[3] = makeFormat(app, L"Segoe UI", 16.5f, DWRITE_FONT_WEIGHT_BOLD, 1.45f);
-    app.fmtHead[4] = makeFormat(app, L"Segoe UI", 16.f, DWRITE_FONT_WEIGHT_BOLD, 1.45f);
-    app.fmtHead[5] = makeFormat(app, L"Segoe UI", 15.f, DWRITE_FONT_WEIGHT_BOLD, 1.45f);
+    app.fmtBody = makeFormat(app, L"Segoe UI", 15.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.65f);
+    app.fmtHead[0] = makeFormat(app, L"Segoe UI", 29.f, DWRITE_FONT_WEIGHT_BOLD, 1.30f);
+    app.fmtHead[1] = makeFormat(app, L"Segoe UI", 22.f, DWRITE_FONT_WEIGHT_BOLD, 1.35f);
+    app.fmtHead[2] = makeFormat(app, L"Segoe UI", 18.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.40f);
+    app.fmtHead[3] = makeFormat(app, L"Segoe UI", 16.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
+    app.fmtHead[4] = makeFormat(app, L"Segoe UI", 15.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
+    app.fmtHead[5] = makeFormat(app, L"Segoe UI", 15.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
     app.fmtCode = makeFormat(app, L"Consolas", 13.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.55f);
-    app.fmtTable = makeFormat(app, L"Segoe UI", 15.f, DWRITE_FONT_WEIGHT_NORMAL, 1.45f);
-    app.fmtTableHead = makeFormat(app, L"Segoe UI", 15.f, DWRITE_FONT_WEIGHT_BOLD, 1.45f);
-    app.fmtMarkerRight = makeFormat(app, L"Segoe UI", 16.f, DWRITE_FONT_WEIGHT_NORMAL, 1.6f);
+    app.fmtTable = makeFormat(app, L"Segoe UI", 14.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.45f);
+    app.fmtTableHead = makeFormat(app, L"Segoe UI", 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
+
+    app.fmtMarkerRight = makeFormat(app, L"Segoe UI", 15.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.65f);
     if (app.fmtMarkerRight) {
         app.fmtMarkerRight->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         app.fmtMarkerRight->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
 
-    app.fmtToc = makeFormat(app, L"Segoe UI", 14.f, DWRITE_FONT_WEIGHT_NORMAL, 1.5f);
-    if (app.fmtToc) {
-        app.fmtToc->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        ComPtr<IDWriteInlineObject> ellipsis;
-        DWRITE_TRIMMING tr = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        if (SUCCEEDED(app.dwrite->CreateEllipsisTrimmingSign(app.fmtToc.get(), ellipsis.put())))
-            app.fmtToc->SetTrimming(&tr, ellipsis.get());
-    }
-    app.fmtBtn = makeFormat(app, L"Segoe UI", 13.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.4f);
-    if (app.fmtBtn) {
-        app.fmtBtn->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        app.fmtBtn->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        app.fmtBtn->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
+    app.fmtToc = makeFormat(app, L"Segoe UI", 13.f, DWRITE_FONT_WEIGHT_NORMAL, 1.4f);
+    app.fmtTocActive = makeFormat(app, L"Segoe UI", 13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.4f);
+    setSingleLineEllipsis(app, app.fmtToc.get());
+    setSingleLineEllipsis(app, app.fmtTocActive.get());
+
     app.fmtTab = makeFormat(app, L"Segoe UI", 13.f, DWRITE_FONT_WEIGHT_NORMAL, 1.35f);
     app.fmtTabActive = makeFormat(app, L"Segoe UI", 13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.35f);
-    for (IDWriteTextFormat* f : {app.fmtTab.get(), app.fmtTabActive.get()}) {
-        if (!f) continue;
-        f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        ComPtr<IDWriteInlineObject> ellipsis;
-        DWRITE_TRIMMING trimming = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        if (SUCCEEDED(app.dwrite->CreateEllipsisTrimmingSign(f, ellipsis.put())))
-            f->SetTrimming(&trimming, ellipsis.get());
-    }
-    app.fmtStatus = makeFormat(app, L"Segoe UI", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.4f);
-    if (app.fmtStatus) app.fmtStatus->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    app.fmtSource = makeFormat(app, L"Consolas", 14.f, DWRITE_FONT_WEIGHT_NORMAL, 1.43f);
+    setSingleLineEllipsis(app, app.fmtTab.get());
+    setSingleLineEllipsis(app, app.fmtTabActive.get());
+
+    app.fmtStatus = makeFormat(app, L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.3f);
+    app.fmtStatusMid = makeFormat(app, L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.3f);
+    app.fmtStatusRight = makeFormat(app, L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.3f);
+    setSingleLineEllipsis(app, app.fmtStatus.get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+    setSingleLineEllipsis(app, app.fmtStatusMid.get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    setSingleLineEllipsis(app, app.fmtStatusRight.get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+    // Uniform plain-text VS Code-style monospace source format with soft word wrap
+    app.fmtSource = makeFormat(app, L"Consolas", 14.f, DWRITE_FONT_WEIGHT_NORMAL, 1.57f);
     if (app.fmtSource) {
-        app.fmtSource->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        app.fmtSource->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 20.f, 15.f);
+        app.fmtSource->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        app.fmtSource->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, srcLineHeight(), 16.5f);
     }
-    app.fmtIcon = makeFormat(app, L"Segoe UI", 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.2f);
-    if (app.fmtIcon) {
-        app.fmtIcon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        app.fmtIcon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        app.fmtIcon->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    app.fmtSourceNum = makeFormat(app, L"Consolas", 12.f, DWRITE_FONT_WEIGHT_NORMAL, 1.5f);
+    if (app.fmtSourceNum) {
+        app.fmtSourceNum->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        app.fmtSourceNum->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        app.fmtSourceNum->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
-    app.fmtIconBold = makeFormat(app, L"Segoe UI", 15.f, DWRITE_FONT_WEIGHT_BOLD, 1.2f);
-    if (app.fmtIconBold) {
-        app.fmtIconBold->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        app.fmtIconBold->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        app.fmtIconBold->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
+
+    app.fmtIcon = makeFormat(app, L"Segoe UI", 12.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.2f);
+    app.fmtIconBold = makeFormat(app, L"Segoe UI", 14.f, DWRITE_FONT_WEIGHT_BOLD, 1.2f);
+    app.fmtIconItalic = makeFormat(app, L"Times New Roman", 15.f, DWRITE_FONT_WEIGHT_NORMAL, 1.2f,
+                                   DWRITE_FONT_STYLE_ITALIC);
+    app.fmtIconMono = makeFormat(app, L"Consolas", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.2f);
+    setIconFormat(app.fmtIcon.get());
+    setIconFormat(app.fmtIconBold.get());
+    setIconFormat(app.fmtIconItalic.get());
+    setIconFormat(app.fmtIconMono.get());
+
     for (const wchar_t* family : {L"Segoe Fluent Icons", L"Segoe MDL2 Assets"}) {
         ComPtr<IDWriteTextFormat> f;
         if (SUCCEEDED(app.dwrite->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                                    10.f, L"", f.put()))) {
-            f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            setIconFormat(f.get());
             app.fmtCaption = std::move(f);
             break;
         }
     }
-    app.fmtIconMono = makeFormat(app, L"Consolas", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.2f);
-    if (app.fmtIconMono) {
-        app.fmtIconMono->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        app.fmtIconMono->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        app.fmtIconMono->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
-    {
-        ComPtr<IDWriteTextFormat> f;
-        if (SUCCEEDED(app.dwrite->CreateTextFormat(L"Times New Roman", nullptr,
-                                                   DWRITE_FONT_WEIGHT_NORMAL,
-                                                   DWRITE_FONT_STYLE_ITALIC,
-                                                   DWRITE_FONT_STRETCH_NORMAL, 16.f, L"",
-                                                   f.put()))) {
-            f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            f->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 18.f, 14.f);
-            app.fmtIconItalic = std::move(f);
-        }
-    }
 
     app.th = makeTheme(app.themeDark);
-    return app.fmtBody && app.fmtCode && app.fmtHead[0];
+    return app.fmtBody && app.fmtCode && app.fmtSource && app.fmtHead[0];
 }
 
 void releaseTarget(App& app) {
     app.rt.reset();
-    app.brText.reset();
-    app.brMuted.reset();
-    app.brLink.reset();
-    app.brCodeBg.reset();
-    app.brCodeText.reset();
-    app.brRule.reset();
-    app.brQuote.reset();
-    app.brTableHead.reset();
-    app.brTableLine.reset();
-    app.brThumb.reset();
-    app.brPanel.reset();
-    app.brAccent.reset();
-    app.brSel.reset();
-    app.brHilite.reset();
-    app.brKw.reset();
-    app.brStr.reset();
-    app.brCom.reset();
-    app.brNum.reset();
+    ComPtr<ID2D1SolidColorBrush>* brushes[] = {
+        &app.brShell, &app.brBg, &app.brPanel, &app.brSurface, &app.brSurfaceStrong, &app.brBorder,
+        &app.brText, &app.brMuted, &app.brFaint, &app.brCodeBg, &app.brCodeText, &app.brQuote,
+        &app.brQuoteBg, &app.brTableHead, &app.brTableLine, &app.brThumb, &app.brSel,
+        &app.brHilite, &app.brHiliteBorder, &app.brKw, &app.brStr, &app.brCom, &app.brNum,
+    };
+    for (auto* b : brushes) b->reset();
 }
 
 void createTarget(App& app) {
@@ -278,119 +385,110 @@ void createTarget(App& app) {
 
     D2D1_RENDER_TARGET_PROPERTIES rtp = {};
     rtp.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
-    rtp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    rtp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    rtp.pixelFormat = {DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
     rtp.dpiX = app.dpi;
     rtp.dpiY = app.dpi;
-    rtp.usage = D2D1_RENDER_TARGET_USAGE_NONE;
-    rtp.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
 
-    D2D1_HWND_RENDER_TARGET_PROPERTIES htp = {};
-    htp.hwnd = app.hwnd;
-    htp.pixelSize.width = pw;
-    htp.pixelSize.height = ph;
-    htp.presentOptions = D2D1_PRESENT_OPTIONS_NONE;
-
+    D2D1_HWND_RENDER_TARGET_PROPERTIES htp = {app.hwnd, {pw, ph}, D2D1_PRESENT_OPTIONS_NONE};
     if (FAILED(app.d2d->CreateHwndRenderTarget(&rtp, &htp, app.rt.put()))) return;
     app.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
 
-    auto mk = [&](ComPtr<ID2D1SolidColorBrush>& b) {
-        app.rt->CreateSolidColorBrush(rgb(0), b.put());
+    ComPtr<ID2D1SolidColorBrush>* brushes[] = {
+        &app.brShell, &app.brBg, &app.brPanel, &app.brSurface, &app.brSurfaceStrong, &app.brBorder,
+        &app.brText, &app.brMuted, &app.brFaint, &app.brCodeBg, &app.brCodeText, &app.brQuote,
+        &app.brQuoteBg, &app.brTableHead, &app.brTableLine, &app.brThumb, &app.brSel,
+        &app.brHilite, &app.brHiliteBorder, &app.brKw, &app.brStr, &app.brCom, &app.brNum,
     };
-    mk(app.brText);
-    mk(app.brMuted);
-    mk(app.brLink);
-    mk(app.brCodeBg);
-    mk(app.brCodeText);
-    mk(app.brRule);
-    mk(app.brQuote);
-    mk(app.brTableHead);
-    mk(app.brTableLine);
-    mk(app.brThumb);
-    mk(app.brPanel);
-    mk(app.brAccent);
-    mk(app.brSel);
-    mk(app.brHilite);
-    mk(app.brKw);
-    mk(app.brStr);
-    mk(app.brCom);
-    mk(app.brNum);
-
+    for (auto* b : brushes) app.rt->CreateSolidColorBrush(rgb(0), b->put());
     applyTheme(app);
 }
 
 void applyTheme(App& app) {
     app.th = makeTheme(app.themeDark);
-    if (app.brText) app.brText->SetColor(app.th.text);
-    if (app.brMuted) app.brMuted->SetColor(app.th.muted);
-    if (app.brLink) app.brLink->SetColor(app.th.link);
-    if (app.brCodeBg) app.brCodeBg->SetColor(app.th.codeBg);
-    if (app.brCodeText) app.brCodeText->SetColor(app.th.codeText);
-    if (app.brRule) app.brRule->SetColor(app.th.rule);
-    if (app.brQuote) app.brQuote->SetColor(app.th.quoteBar);
-    if (app.brTableHead) app.brTableHead->SetColor(app.th.tableHead);
-    if (app.brTableLine) app.brTableLine->SetColor(app.th.tableLine);
-    if (app.brThumb) app.brThumb->SetColor(app.th.thumb);
-    if (app.brPanel) app.brPanel->SetColor(app.th.panel);
-    if (app.brAccent) app.brAccent->SetColor(app.th.link);
-    if (app.brSel) app.brSel->SetColor(app.th.selection);
-    if (app.brHilite) app.brHilite->SetColor(app.th.highlight);
-    if (app.brKw) app.brKw->SetColor(app.th.kw);
-    if (app.brStr) app.brStr->SetColor(app.th.str);
-    if (app.brCom) app.brCom->SetColor(app.th.com);
-    if (app.brNum) app.brNum->SetColor(app.th.num);
+    if (!app.rt) return;
+    app.brShell->SetColor(app.th.shell);
+    app.brBg->SetColor(app.th.bg);
+    app.brPanel->SetColor(app.th.panel);
+    app.brSurface->SetColor(app.th.surface);
+    app.brSurfaceStrong->SetColor(app.th.surfaceStrong);
+    app.brBorder->SetColor(app.th.border);
+    app.brText->SetColor(app.th.text);
+    app.brMuted->SetColor(app.th.muted);
+    app.brFaint->SetColor(app.th.faint);
+    app.brCodeBg->SetColor(app.th.codeBg);
+    app.brCodeText->SetColor(app.th.codeText);
+    app.brQuote->SetColor(app.th.quoteBar);
+    app.brQuoteBg->SetColor(app.th.quoteBg);
+    app.brTableHead->SetColor(app.th.tableHead);
+    app.brTableLine->SetColor(app.th.tableLine);
+    app.brThumb->SetColor(app.th.thumb);
+    app.brSel->SetColor(app.th.selection);
+    app.brHilite->SetColor(app.th.highlight);
+    app.brHiliteBorder->SetColor(app.th.highlightBorder);
+    app.brKw->SetColor(app.th.kw);
+    app.brStr->SetColor(app.th.str);
+    app.brCom->SetColor(app.th.com);
+    app.brNum->SetColor(app.th.num);
 }
 
 ScrollGeom scrollGeom(const App& app) {
     ScrollGeom g = {};
-    float trackH = app.viewH() - 16.f;
-    const Layout& layout = app.tab().lay;
-    float contentH = std::max({layout.contentH, layout.heightFloor, app.viewH()});
+    if (!app.hasTab()) return g;
+    const Tab& tab = app.tab();
+    const float trackH = std::max(1.f, app.viewH() - 20.f);
+    float contentH = app.viewH();
+    float curScroll = 0.f;
+    if (tab.mode == Mode::Source) {
+        contentH = std::max(tab.src.totalH + 14.f + app.toolbarInset(), app.viewH());
+        curScroll = tab.srcScrollY;
+    } else {
+        contentH = std::max({tab.lay.contentH, tab.lay.heightFloor, app.viewH()});
+        curScroll = tab.scrollY;
+    }
     g.visible = contentH > app.viewH() + 1.f;
-    g.trackW = 8.f;
-    g.trackX = app.contentRight() - g.trackW - 4.f;
-    g.trackY = app.contentTop() + 8.f;
+    g.trackW = 6.f;
+    g.trackX = app.contentRight() - g.trackW - 5.f;
+    g.trackY = app.contentTop() + 10.f;
     g.trackH = trackH;
-    float ratio = app.viewH() / contentH;
-    g.thumbH = std::max(28.f, trackH * ratio);
+    g.thumbH = std::max(30.f, trackH * (app.viewH() / contentH));
     float maxScroll = std::max(1.f, contentH - app.viewH());
-    float t = app.tab().scrollY / maxScroll;
-    if (t < 0.f) t = 0.f;
-    if (t > 1.f) t = 1.f;
+    float t = std::clamp(curScroll / maxScroll, 0.f, 1.f);
     g.thumbY = g.trackY + (trackH - g.thumbH) * t;
     return g;
 }
 
 void scrollToThumb(App& app, float thumbY) {
+    if (!app.hasTab()) return;
     ScrollGeom g = scrollGeom(app);
     float span = g.trackH - g.thumbH;
     if (span <= 0.f) return;
-    float t = (thumbY - g.trackY) / span;
-    if (t < 0.f) t = 0.f;
-    if (t > 1.f) t = 1.f;
-    const Layout& layout = app.tab().lay;
-    float contentH = std::max({layout.contentH, layout.heightFloor, app.viewH()});
-    scrollTo(app, t * (contentH - app.viewH()));
+    float t = std::clamp((thumbY - g.trackY) / span, 0.f, 1.f);
+    const Tab& tab = app.tab();
+    if (tab.mode == Mode::Source) {
+        float contentH = std::max(tab.src.totalH + 14.f + app.toolbarInset(), app.viewH());
+        srcScrollTo(app, t * (contentH - app.viewH()));
+    } else {
+        float contentH = std::max({tab.lay.contentH, tab.lay.heightFloor, app.viewH()});
+        scrollTo(app, t * (contentH - app.viewH()));
+    }
 }
 
 void scrollTo(App& app, float y) {
-    if (y < 0.f) y = 0.f;
-    if (app.hasTab() && app.tab().lay.done) {
-        float maxY = std::max(0.f, app.tab().lay.contentH - app.viewH());
-        if (y > maxY) y = maxY;
-    }
-    if (app.hasTab()) {
-        app.tab().pendingBlock = -1;
-        app.tab().revealEditor = false;
-        app.tab().scrollY = y;
-    }
+    if (!app.hasTab()) return;
+    y = std::max(0.f, y);
+    if (app.tab().lay.done)
+        y = std::min(y, std::max(0.f, app.tab().lay.contentH - app.viewH()));
+    app.tab().pendingBlock = -1;
+    app.tab().revealEditor = false;
+    app.tab().scrollY = y;
     ensureLayoutForView(app);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
 void ensureLayoutForView(App& app) {
     if (!app.hasTab() || app.tab().mode != Mode::Preview) return;
-    if (app.tab().layoutWidth != app.contentRight()) {
+    const float key = app.contentRight() - app.contentLeft() + (app.showToolbar ? 0.25f : 0.f);
+    if (app.tab().layoutWidth != key) {
         reflowAnchor(app);
         return;
     }
@@ -401,108 +499,31 @@ void ensureLayoutForView(App& app) {
     if (!app.tab().lay.done) SetTimer(app.hwnd, 1, 10, nullptr);
 }
 
-// ------------------------------------------------------------------ outline
-
-namespace {
-
-const float kTocItemH = 26.f;
-const float kTocTopPad = 10.f;
-
-int currentOutlineIndex(const App& app) {
-    int cur = -1;
-    for (int i = 0; i < (int)app.tab().toc.size(); ++i) {
-        size_t b = (size_t)app.tab().toc[i].blockIndex;
-        if (b >= app.tab().lay.blockY.size()) break;
-        if (app.tab().lay.blockY[b] <= app.tab().scrollY + 14.f) cur = i;
-        else break;
-    }
-    return cur;
+void clampOutlineWidth(App& app) {
+    float maxW = std::min(App::kOutlineMaxW, std::max(App::kOutlineMinW, app.vw * 0.45f));
+    app.outlineW = std::clamp(app.outlineW, App::kOutlineMinW, maxW);
 }
-
-void clampOutlineScroll(App& app) {
-    float panelH = app.viewH() - kTocTopPad * 2.f;
-    float total = (float)app.tab().toc.size() * kTocItemH;
-    float maxS = std::max(0.f, total - panelH);
-    if (app.outlineScroll < 0.f) app.outlineScroll = 0.f;
-    if (app.outlineScroll > maxS) app.outlineScroll = maxS;
-}
-
-void followOutline(App& app) {
-    int cur = currentOutlineIndex(app);
-    if (cur < 0) return;
-    float panelH = app.viewH() - kTocTopPad * 2.f;
-    float top = (float)cur * kTocItemH - app.outlineScroll;
-    if (top < 0.f) app.outlineScroll = (float)cur * kTocItemH;
-    else if (top + kTocItemH > panelH)
-        app.outlineScroll = (float)cur * kTocItemH + kTocItemH - panelH;
-    clampOutlineScroll(app);
-}
-
-void drawOutline(App& app) {
-    float x0 = app.contentRight();
-    if (x0 >= app.vw - 1.f) return;
-    app.rt->FillRectangle(rect(x0, app.contentTop(), app.vw, app.vh - app.statusH),
-                          app.brPanel.get());
-    app.rt->FillRectangle(rect(x0, app.contentTop(), x0 + 1.f, app.vh - app.statusH),
-                          app.brRule.get());
-    app.rt->PushAxisAlignedClip(rect(x0 + 1.f, app.contentTop(), app.vw, app.vh - app.statusH),
-                                D2D1_ANTIALIAS_MODE_ALIASED);
-
-    if (app.tab().toc.empty()) {
-        app.rt->DrawText(L"\u6ca1\u6709\u6807\u9898", 4, app.fmtToc.get(),
-                         rect(x0 + 14.f, app.contentTop() + 14.f, app.vw - 14.f,
-                              app.contentTop() + 60.f),
-                         app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    }
-
-    followOutline(app);
-    int cur = currentOutlineIndex(app);
-    for (int i = 0; i < (int)app.tab().toc.size(); ++i) {
-        float top = 0.f, bottom = 0.f;
-        outlineEntryRect(app, i, &top, &bottom);
-        if (bottom < app.contentTop()) continue;
-        if (top > app.vh) break;
-        float indent = 12.f + (float)(app.tab().toc[i].level - 1) * 12.f;
-        D2D1_RECT_F r = rect(x0 + indent, top, app.vw - 12.f, bottom);
-        if (i == cur)
-            app.rt->FillRoundedRectangle(
-                D2D1_ROUNDED_RECT{rect(x0 + 6.f, top + 2.f, app.vw - 6.f, bottom - 2.f), 4.f, 4.f},
-                app.brTableHead.get());
-        app.rt->DrawText(app.tab().toc[i].text.c_str(), (UINT32)app.tab().toc[i].text.size(),
-                         app.fmtToc.get(), r,
-                         i == cur ? app.brText.get() : app.brMuted.get(),
-                         D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    }
-    app.rt->PopAxisAlignedClip();
-}
-
-}  // namespace
-
 
 void outlineEntryRect(const App& app, int index, float* top, float* bottom) {
-    float y = app.contentTop() + kTocTopPad + (float)index * kTocItemH - app.outlineScroll;
+    float y = app.cardTop() + kTocHeaderH + (float)index * kTocItemH - app.outlineScroll;
     *top = y;
     *bottom = y + kTocItemH;
 }
 
 int outlineHit(const App& app, float x, float y) {
     if (!app.showOutline || !app.hasTab()) return -1;
-    if (x < app.contentRight() || y < app.contentTop()) return -1;
-    float rel = y - app.contentTop() - kTocTopPad + app.outlineScroll;
+    D2D1_RECT_F card = app.outlineCardRect();
+    if (x < card.left || x > card.right || y < card.top + kTocHeaderH || y > card.bottom) return -1;
+    float rel = y - (card.top + kTocHeaderH) + app.outlineScroll;
     if (rel < 0.f) return -1;
     int i = (int)(rel / kTocItemH);
-    if (i < 0 || i >= (int)app.tab().toc.size()) return -1;
-    return i;
+    return (i >= 0 && i < (int)app.tab().toc.size()) ? i : -1;
 }
 
 void scrollOutline(App& app, float dy) {
-    if (!app.showOutline) return;
-    float panelH = app.viewH() - 20.f;
-    float total = (float)app.tab().toc.size() * 26.f;
-    float maxS = std::max(0.f, total - panelH);
+    if (!app.showOutline || !app.hasTab()) return;
     app.outlineScroll += dy;
-    if (app.outlineScroll < 0.f) app.outlineScroll = 0.f;
-    if (app.outlineScroll > maxS) app.outlineScroll = maxS;
+    clampOutlineScroll(app);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
@@ -515,13 +536,16 @@ void resolvePendingScroll(App& app) {
             tab.scrollY = std::max(0.f, std::min(y, tab.lay.contentH - app.viewH()));
         }
     }
-    if (tab.lay.done) tab.scrollY = std::clamp(tab.scrollY, 0.f,
-                                               std::max(0.f, tab.lay.contentH - app.viewH()));
+    if (tab.lay.done)
+        tab.scrollY = std::clamp(tab.scrollY, 0.f, std::max(0.f, tab.lay.contentH - app.viewH()));
 }
 
 void scrollToBlock(App& app, int blockIndex, float offset) {
-    if (!app.hasTab() || blockIndex < 0 ||
-        (size_t)blockIndex >= app.tab().doc.blocks.size()) return;
+    if (!app.hasTab() || blockIndex < 0 || (size_t)blockIndex >= app.tab().doc.blocks.size()) return;
+    if (app.tab().mode == Mode::Source) {
+        srcScrollToLine(app, app.tab().doc.blocks[(size_t)blockIndex].firstLine);
+        return;
+    }
     app.tab().pendingBlock = blockIndex;
     app.tab().pendingOffset = offset;
     ensureLayoutForView(app);
@@ -531,12 +555,21 @@ void scrollToBlock(App& app, int blockIndex, float offset) {
 void toggleOutline(App& app) {
     if (!app.hasTab()) return;
     app.showOutline = !app.showOutline;
+    clampOutlineWidth(app);
     if (!app.showOutline) app.outlineScroll = 0.f;
     if (app.tab().mode == Mode::Preview) reflowAnchor(app);
+    else srcSyncLayout(app);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
-// ------------------------------------------------------------------ paint
+void toggleToolbar(App& app) {
+    app.showToolbar = !app.showToolbar;
+    if (app.hasTab()) {
+        if (app.tab().mode == Mode::Preview) reflowAnchor(app);
+        else srcSyncLayout(app);
+    }
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
 
 void paint(App& app) {
     if (!app.d2d) return;
@@ -544,80 +577,81 @@ void paint(App& app) {
         createTarget(app);
         if (!app.rt) return;
     }
+
     app.rt->BeginDraw();
     D2D1_MATRIX_3X2_F identity = {1.f, 0.f, 0.f, 1.f, 0.f, 0.f};
     app.rt->SetTransform(identity);
-    app.rt->Clear(app.th.bg);
+    app.rt->Clear(app.th.shell);
 
-    if (!app.hasTab()) {
-        drawChrome(app);
-        HRESULT hr = app.rt->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET) { releaseTarget(app); createTarget(app); }
-        return;
-    }
+    D2D1_RECT_F card = app.mainCardRect();
+    D2D1_ROUNDED_RECT cardRR = {card, App::kCardRadius, App::kCardRadius};
 
-    Tab& t = app.tab();
-    float cRight = app.contentRight();
+    {
+        RoundedClip cardClip(app, cardRR);
+        app.rt->FillRectangle(card, app.brBg.get());
 
-    if (t.mode == Mode::Source) {
-        srcDraw(app);
-    } else {
-        app.rt->PushAxisAlignedClip(rect(0.f, app.contentTop(), cRight, app.vh - app.statusH),
-                                    D2D1_ANTIALIAS_MODE_ALIASED);
-        D2D1_MATRIX_3X2_F tr = {1.f, 0.f, 0.f, 1.f, 0.f, app.contentTop() - t.scrollY};
-        app.rt->SetTransform(tr);
+        if (app.hasTab()) {
+            Tab& t = app.tab();
+            if (t.mode == Mode::Source) {
+                srcDraw(app);
+            } else {
+                D2D1_MATRIX_3X2_F tr = {1.f, 0.f, 0.f, 1.f, 0.f, app.contentTop() - t.scrollY};
+                app.rt->SetTransform(tr);
 
-        if (t.lay.items.empty() && t.lay.edit.block < 0) {
-            app.rt->SetTransform(identity);
-            const wchar_t* hint = L"点击此处开始编辑";
-            ComPtr<IDWriteTextLayout> tl;
-            DWRITE_TEXT_METRICS m = {};
-            if (SUCCEEDED(app.dwrite->CreateTextLayout(hint, (UINT32)wcslen(hint),
-                                                       app.fmtBody.get(), cRight, 100.f, tl.put()))) {
-                tl->GetMetrics(&m);
-                D2D1_POINT_2F pt = {std::floor((cRight - m.width) * 0.5f),
-                                    app.contentTop() + std::floor((app.viewH() - m.height) * 0.5f)};
-                app.rt->DrawTextLayout(pt, tl.get(), app.brMuted.get(),
-                                       D2D1_DRAW_TEXT_OPTIONS_NONE);
-            }
-        } else {
-            auto it = std::lower_bound(t.lay.items.begin(), t.lay.items.end(), t.scrollY - 200.f,
-                                       [](const Item& item, float y) { return item.y + item.h < y; });
-            for (; it != t.lay.items.end() && it->y <= t.scrollY + app.viewH() + 200.f; ++it) {
-                if (!t.lay.edit.replacesBlock || it->blockIndex != t.lay.edit.block) {
-                    drawItem(app, *it);
-                } else if (it->kind == BKind::Code) {
-                    drawCode(app, *it, false);
-                } else if (it->kind == BKind::Image) {
-                    drawImageBlock(app, *it, it->imgPath);
-                } else if (it->quoteDepth > 0 && !t.lay.edit.prefix) {
-                    app.rt->FillRectangle(rect(it->x - 12.f, it->y, it->x - 9.f, it->y + it->h),
-                                          app.brQuote.get());
+                if (t.lay.items.empty() && t.lay.edit.block < 0) {
+                    app.rt->SetTransform(identity);
+                    const wchar_t* hint = L"点击此处开始编辑";
+                    ComPtr<IDWriteTextLayout> tl;
+                    if (SUCCEEDED(app.dwrite->CreateTextLayout(hint, (UINT32)wcslen(hint), app.fmtBody.get(),
+                                                               card.right - card.left, 100.f, tl.put()))) {
+                        DWRITE_TEXT_METRICS m = {};
+                        tl->GetMetrics(&m);
+                        D2D1_POINT_2F pt = {card.left + std::floor(((card.right - card.left) - m.width) * 0.5f),
+                                            card.top + std::floor((app.viewH() - m.height) * 0.5f)};
+                        app.rt->DrawTextLayout(pt, tl.get(), app.brFaint.get());
+                    }
+                } else {
+                    auto it = std::lower_bound(t.lay.items.begin(), t.lay.items.end(), t.scrollY - 200.f,
+                                               [](const Item& item, float y) { return item.y + item.h < y; });
+                    for (; it != t.lay.items.end() && it->y <= t.scrollY + app.viewH() + 200.f; ++it) {
+                        if (!t.lay.edit.replacesBlock || it->blockIndex != t.lay.edit.block) {
+                            drawItem(app, *it);
+                        } else if (it->kind == BKind::Code) {
+                            drawCode(app, *it, false);
+                        } else if (it->kind == BKind::Image) {
+                            drawImageBlock(app, *it, it->imgPath);
+                        } else if (it->quoteDepth > 0 && !t.lay.edit.prefix) {
+                            D2D1_ROUNDED_RECT bar = {rect(it->x - 13.f, it->y + 2.f, it->x - 10.f, it->y + it->h - 2.f),
+                                                     1.5f, 1.5f};
+                            app.rt->FillRoundedRectangle(bar, app.brQuote.get());
+                        }
+                    }
+                    drawPreviewEditor(app);
+                    app.rt->SetTransform(identity);
                 }
             }
-            drawPreviewEditor(app);
-            app.rt->SetTransform(identity);
-        }
-        app.rt->PopAxisAlignedClip();
 
-        ScrollGeom g = scrollGeom(app);
-        if (g.visible && app.brThumb) {
-            D2D1_ROUNDED_RECT rr;
-            rr.rect = rect(g.trackX, g.thumbY, g.trackX + g.trackW, g.thumbY + g.thumbH);
-            rr.radiusX = 4.f;
-            rr.radiusY = 4.f;
-            app.rt->FillRoundedRectangle(rr, app.brThumb.get());
+            ScrollGeom g = scrollGeom(app);
+            if (g.visible) {
+                D2D1_ROUNDED_RECT rr = {rect(g.trackX, g.thumbY, g.trackX + g.trackW, g.thumbY + g.thumbH),
+                                        3.f, 3.f};
+                app.rt->FillRoundedRectangle(rr, app.brThumb.get());
+            }
         }
-        if (app.showOutline) drawOutline(app);
     }
 
+    app.rt->DrawRoundedRectangle(cardRR, app.brBorder.get(), 1.f);
+    if (app.hasTab() && app.showOutline) drawOutline(app);
     drawChrome(app);
 
     HRESULT hr = app.rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
         releaseTarget(app);
         createTarget(app);
-        layoutReset(app);
-        ensureLayoutForView(app);
+        if (app.hasTab()) {
+            app.tab().src.invalidate();
+            layoutReset(app);
+            ensureLayoutForView(app);
+        }
     }
 }

@@ -2,7 +2,6 @@
 #include "common.h"
 #include "doc.h"
 
-// One laid-out block, ready to paint.
 struct Item {
     int blockIndex = 0;
     BKind kind = BKind::Para;
@@ -10,10 +9,10 @@ struct Item {
     ComPtr<IDWriteTextLayout> tl;
 
     int quoteDepth = 0;
-    float baseline = 20.f;   // first line baseline, relative to y
+    float baseline = 20.f;
     float codePadY = 12.f;
-    std::wstring marker;      // bullet / "1."
-    std::wstring imgPath;     // resolved image path
+    std::wstring marker;
+    std::wstring imgPath;
 
     // Table
     std::vector<ComPtr<IDWriteTextLayout>> cells;
@@ -26,28 +25,24 @@ struct PreviewEdit {
     int block = -1;
     bool replacesBlock = false;
     UINT32 prefixLength = 0;
-    float x = 0.f, y = 0.f, h = 0.f, lineHeight = 0.f, prefixX = 0.f, extra = 0.f;
-    float scrollX = 0.f, maxScrollX = 0.f;
+    float x = 0.f, y = 0.f, w = 0.f, h = 0.f, lineHeight = 0.f, prefixX = 0.f, extra = 0.f;
 };
 
 struct Layout {
     std::vector<Item> items;
-    std::vector<float> blockY;   // top of each block, filled as it is laid out
+    std::vector<float> blockY;
     size_t next = 0;
     PreviewEdit edit;
-    float contentH = 0, heightFloor = 0;
+    float contentH = 0.f, heightFloor = 0.f;
     bool done = false;
 };
 
 struct App;
 
 void layoutReset(App& app);
-// Lays out blocks until the bottom of the viewport (untilY) is covered, or the
-// time budget runs out. Leaves done == false when work remains.
 void layoutStep(App& app, float untilY, int budgetMs);
 void updateDocumentLayout(App& app, Doc doc);
 void clearPreviewLayout(App& app);
 void layoutPreviewEditor(App& app);
-// Re-anchors the scroll position on the block currently at the top.
 void reflowAnchor(App& app);
 int blockAtScroll(const App& app);

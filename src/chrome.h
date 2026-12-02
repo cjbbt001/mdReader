@@ -3,13 +3,15 @@
 
 enum class ChromeAction {
     None = 0,
+    Open,
     NewTab,
     TabMenu,
     CloseTab,
     SelectTab,
-    Outline,
     ToggleMode,
     ToggleTheme,
+    ToggleToolbar,
+    Outline,
     H1,
     H2,
     H3,
@@ -21,11 +23,6 @@ enum class ChromeAction {
     Code,
     Link,
     Image,
-    Find,
-    Open,
-    Save,
-    Undo,
-    Redo,
     FindNext,
     FindPrev,
     CloseFind,
@@ -34,29 +31,16 @@ enum class ChromeAction {
 struct ChromeHit {
     ChromeAction action = ChromeAction::None;
     int index = -1;  // tab index for SelectTab / CloseTab
-    int button = -1; // toolbar button index
+    int button = -1; // hoverable icon button index
 };
 
-enum class ToolGroup { Left, Middle, Right };
-
-struct ToolButton {
-    ChromeAction action;
-    const wchar_t* tip;
-    bool needsEditor;
-    ToolGroup group;
-};
-
-extern const ToolButton kToolButtons[];
-extern const int kToolButtonCount;
-
-void drawChrome(App& app);          // tab strip, toolbar, find bar, status bar
+void drawChrome(App& app);
 ChromeHit chromeHitTest(const App& app, float x, float y);
-D2D1_RECT_F toolButtonRect(const App& app, int index);
-void toolButtonRects(const App& app, D2D1_RECT_F* out);
-int toolButtonIndexAt(const App& app, float x, float y);
+int chromeHoverButtonAt(const App& app, float x, float y);
 D2D1_RECT_F tabOverflowRect(const App& app);
 D2D1_RECT_F findBarRect(const App& app);
-D2D1_RECT_F captionIconRect(const App& app);
+D2D1_RECT_F findInputRect(const App& app);
+D2D1_RECT_F floatingToolbarRect(const App& app);
 D2D1_RECT_F captionMinRect(const App& app);
 D2D1_RECT_F captionMaxRect(const App& app);
 D2D1_RECT_F captionCloseRect(const App& app);

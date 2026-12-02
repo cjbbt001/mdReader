@@ -93,10 +93,8 @@ std::wstring resolveImagePath(const Tab& t, const std::wstring& src) {
     std::wstring s = src;
     if (s.rfind(L"file://", 0) == 0) {
         s = s.substr(7);
-        std::wstring buf(s.size() + 1, L'\0');
-        DWORD n = (DWORD)buf.size();
-        if (SUCCEEDED(UrlUnescapeW(&buf[0], &s[0], &n, URL_UNESCAPE_INPLACE )))
-            s = &buf[0];
+        UrlUnescapeW(s.data(), nullptr, nullptr, URL_UNESCAPE_INPLACE | URL_UNESCAPE_AS_UTF8);
+        s.resize(wcslen(s.c_str()));
     }
     if (s.size() > 2 && s[1] == L':') return s;  // absolute drive path
     size_t slash = t.path.find_last_of(L"\\/");
@@ -186,10 +184,10 @@ void drawImageBlock(App& app, const Item& it, const std::wstring& path) {
         return;
     }
     // placeholder
-    D2D1_ROUNDED_RECT rr = {r, 4.f, 4.f};
+    D2D1_ROUNDED_RECT rr = {r, 10.f, 10.f};
     app.rt->FillRoundedRectangle(rr, app.brCodeBg.get());
-    const wchar_t* label = state == 2 ? L"\u56fe\u7247\u52a0\u8f7d\u5931\u8d25" : L"\u6b63\u5728\u52a0\u8f7d\u2026";
-    app.rt->DrawText(label, (UINT32)wcslen(label), app.fmtBtn.get(),
+    const wchar_t* label = state == 2 ? L"图片加载失败" : L"正在加载…";
+    app.rt->DrawText(label, (UINT32)wcslen(label), app.fmtIcon.get(),
                      rect(r.left, (r.top + r.bottom) * 0.5f - 10.f, r.right,
                           (r.top + r.bottom) * 0.5f + 14.f),
                      app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
