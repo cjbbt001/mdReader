@@ -1,4 +1,5 @@
 #include "app.h"
+#include "chrome.h"
 #include <algorithm>
 #include <cmath>
 #include <shellapi.h>
@@ -92,7 +93,8 @@ void focusPreviewEdit(App& app, Pos pos, bool extend, bool scrollVertically) {
     Tab& tab = app.tab();
     if (tab.editFirst >= 0 && (pos.line < tab.editFirst || pos.line > tab.editLast)) {
         Pos anchor = tab.ed.anchor;
-        finishPreviewEdit(app);
+        app.hoverLink.clear();
+    finishPreviewEdit(app);
         if (extend) tab.ed.anchor = anchor;
     }
     tab.ed.moveTo(pos, extend);
@@ -115,10 +117,20 @@ int linkAt(const std::vector<Run>& runs, IDWriteTextLayout* layout, float x, flo
     return -1;
 }
 
-std::wstring unescapeUrl(std::wstring value) {
-    UrlUnescapeW(value.data(), nullptr, nullptr, URL_UNESCAPE_INPLACE | URL_UNESCAPE_AS_UTF8);
-    value.resize(wcslen(value.c_str()));
+std::wstring unescapeUrl(const std::wstring& value) {
+    if (value.empty()) return {};
+    DWORD len = (DWORD)value.size() + 1;
+    std::wstring out(len, L'\0');
+    if (SUCCEEDED(UrlUnescapeW(const_cast<wchar_t*>(value.c_str()), out.data(), &len, URL_UNESCAPE_AS_UTF8))) {
+        out.resize(len);
+        return out;
+    }
     return value;
+}
+
+bool isMarkdownExt(const wchar_t* ext) {
+    return _wcsicmp(ext, L".md") == 0 || _wcsicmp(ext, L".markdown") == 0 ||
+           _wcsicmp(ext, L".mdown") == 0 || _wcsicmp(ext, L".mkd") == 0;
 }
 
 std::wstring headingSlug(const std::wstring& text) {
@@ -260,13 +272,6 @@ void drawPreviewEditor(App& app) {
     if (edit.block < 0 || edit.y + edit.h < tab.scrollY ||
         edit.y > tab.scrollY + app.viewH()) return;
 
-    // Subtle monochrome focus container matching Apple minimal design
-    const float boxLeft = std::max(app.contentLeft() + 10.f, (edit.prefix ? edit.prefixX : edit.x) - 10.f);
-    const float boxRight = std::min(app.contentRight() - 12.f, edit.x + edit.w + 10.f);
-    D2D1_ROUNDED_RECT focusBox = {rect(boxLeft, edit.y - 4.f, boxRight, edit.y + edit.h + 4.f), 8.f, 8.f};
-    app.rt->FillRoundedRectangle(focusBox, app.brQuoteBg.get());
-    app.rt->DrawRoundedRectangle(focusBox, app.brBorder.get(), 1.f);
-
     Pos start, end;
     tab.ed.selRange(&start, &end);
     const UINT32 first = (UINT32)editOffset(tab, start);
@@ -298,7 +303,7 @@ void drawPreviewEditor(App& app) {
     if (app.caretOn && !app.findOpen && GetFocus() == app.hwnd &&
         previewCaretPoint(app, x, y, height)) {
         y += tab.scrollY - app.contentTop();
-        app.rt->FillRectangle(rect(x, y + 1.f, x + 1.5f, y + height - 1.f), app.brText.get());
+        app.rt->FillRectangle(rect(x, y + height * 0.21f, x + 1.35f, y + height * 0.87f), app.brText.get());
     }
 }
 
@@ -339,12 +344,14 @@ bool previewMouseDown(App& app, float x, float y, bool extend) {
             pos.line = tab.ed.lineCount() - 1;
             pos.col = (int)tab.ed.line(pos.line).size();
         } else {
-            finishPreviewEdit(app);
+            app.hoverLink.clear();
+    finishPreviewEdit(app);
             return false;
         }
     } else {
         if (x < item->x - 24.f || x > item->x + item->w + 12.f) {
-            finishPreviewEdit(app);
+            app.hoverLink.clear();
+    finishPreviewEdit(app);
             return false;
         }
         const Block& block = tab.doc.blocks[(size_t)item->blockIndex];
@@ -382,6 +389,10 @@ int previewLinkAt(App& app, float x, float y) {
     if (!app.hasTab() || app.tab().mode != Mode::Preview || app.findOpen ||
         x < app.contentLeft() || x >= app.contentRight() ||
         y < app.contentTop() || y >= app.cardBottom()) return -1;
+    if (app.showToolbar) {
+        const auto pill = floatingToolbarRect(app);
+        if (x >= pill.left && x <= pill.right && y >= pill.top && y <= pill.bottom) return -1;
+    }
     const auto& tab = app.tab();
     const float localY = y - app.contentTop() + tab.scrollY;
     const Item* item = itemAt(app, localY);
@@ -401,28 +412,71 @@ int previewLinkAt(App& app, float x, float y) {
     return linkAt(block.runs, item->tl.get(), x - item->x, localY - item->y);
 }
 
-void openPreviewLink(App& app, int id) {
-    std::wstring target = app.tab().doc.links[(size_t)id];
+void openLinkTarget(App& app, std::wstring target) {
+    auto trim = [](std::wstring& s) {
+        size_t a = s.find_first_not_of(L" \t\r\n");
+        if (a == std::wstring::npos) { s.clear(); return; }
+        size_t b = s.find_last_not_of(L" \t\r\n");
+        s = s.substr(a, b - a + 1);
+    };
+    trim(target);
+    if (target.size() >= 2 && target.front() == L'<' && target.back() == L'>')
+        target = target.substr(1, target.size() - 2);
+    if (target.empty()) return;
+
+    app.hoverLink.clear();
     finishPreviewEdit(app);
     if (_wcsnicmp(target.c_str(), L"https://", 8) == 0 ||
-        _wcsnicmp(target.c_str(), L"http://", 7) == 0) {
+        _wcsnicmp(target.c_str(), L"http://", 7) == 0 ||
+        _wcsnicmp(target.c_str(), L"mailto:", 7) == 0) {
         ShellExecuteW(app.hwnd, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
+    if (_wcsnicmp(target.c_str(), L"www.", 4) == 0) {
+        std::wstring url = L"https://" + target;
+        ShellExecuteW(app.hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+
     size_t hash = target.find(L'#');
     std::wstring fragment = hash == std::wstring::npos ? L"" : unescapeUrl(target.substr(hash + 1));
-    std::wstring path = unescapeUrl(target.substr(0, hash));
-    if (!path.empty()) {
-        if (path.find(L':') != std::wstring::npos || path.front() == L'/' || path.front() == L'\\')
-            return;
-        const wchar_t* ext = PathFindExtensionW(path.c_str());
-        if (_wcsicmp(ext, L".md") && _wcsicmp(ext, L".markdown") &&
-            _wcsicmp(ext, L".mdown") && _wcsicmp(ext, L".mkd")) return;
-        const std::wstring base = app.tab().path;
-        if (base.empty() || !openPath(app, base.substr(0, base.find_last_of(L"\\/") + 1) + path)) return;
-        if (app.tab().mode == Mode::Source) switchMode(app, Mode::Preview);
+    std::wstring rawPath = target.substr(0, hash);
+
+    if (_wcsnicmp(rawPath.c_str(), L"file://", 7) == 0) {
+        wchar_t buf[1024] = L"";
+        DWORD len = 1024;
+        if (SUCCEEDED(PathCreateFromUrlW(rawPath.c_str(), buf, &len, 0))) rawPath = buf;
+        else return;
+    } else {
+        rawPath = unescapeUrl(rawPath);
     }
-    if (fragment.empty()) return;
+
+    if (!rawPath.empty()) {
+        for (wchar_t& ch : rawPath) if (ch == L'/') ch = L'\\';
+        std::wstring resolved = rawPath;
+        bool isAbs = (rawPath.size() >= 2 && rawPath[1] == L':') ||
+                     (rawPath.size() >= 2 && rawPath[0] == L'\\' && rawPath[1] == L'\\');
+        if (!isAbs) {
+            const std::wstring base = app.hasTab() ? app.tab().path : L"";
+            if (base.empty()) return;
+            size_t slash = base.find_last_of(L"\\/");
+            std::wstring candidate = (slash == std::wstring::npos ? L"" : base.substr(0, slash + 1)) + rawPath;
+            wchar_t full[1024] = L"";
+            if (GetFullPathNameW(candidate.c_str(), 1024, full, nullptr)) resolved = full;
+            else resolved = candidate;
+        }
+        const wchar_t* ext = PathFindExtensionW(resolved.c_str());
+        if (isMarkdownExt(ext)) {
+            if (!openPath(app, resolved)) return;
+            if (app.tab().mode == Mode::Source) switchMode(app, Mode::Preview);
+        } else {
+            if (GetFileAttributesW(resolved.c_str()) != INVALID_FILE_ATTRIBUTES)
+                ShellExecuteW(app.hwnd, L"open", resolved.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        }
+    }
+
+    if (fragment.empty() || !app.hasTab()) return;
     std::unordered_set<std::wstring> used;
     for (const auto& heading : app.tab().toc) {
         const std::wstring base = headingSlug(heading.text);
@@ -435,6 +489,11 @@ void openPreviewLink(App& app, int id) {
             return;
         }
     }
+}
+
+void openPreviewLink(App& app, int id) {
+    if (!app.hasTab() || id < 0 || (size_t)id >= app.tab().doc.links.size()) return;
+    openLinkTarget(app, app.tab().doc.links[(size_t)id]);
 }
 
 void rememberReadingPosition(App& app, const Tab& tab) {

@@ -896,6 +896,9 @@ void loadState(App& app) {
                 app.outlineW = std::clamp(w, App::kOutlineMinW, App::kOutlineMaxW);
         } else if (line.rfind("toolbar=", 0) == 0) {
             app.showToolbar = line.size() > 8 && line[8] == '1';
+        } else if (line.rfind("theme=", 0) == 0 && app.forceTheme == 0) {
+            if (line.compare(6, 4, "dark") == 0) { app.themeDark = true; app.forceTheme = 1; }
+            else if (line.compare(6, 5, "light") == 0) { app.themeDark = false; app.forceTheme = 2; }
         } else if (line.rfind("last=", 0) == 0) {
             std::istringstream record(line.substr(5));
             std::string path;
@@ -923,6 +926,7 @@ void saveState(App& app) {
     f << "outline=" << (app.showOutline ? 1 : 0) << "\n";
     f << "outlineW=" << (int)std::round(app.outlineW) << "\n";
     f << "toolbar=" << (app.showToolbar ? 1 : 0) << "\n";
+    f << "theme=" << (app.themeDark ? "dark" : "light") << "\n";
     f << "last=" << std::quoted(app.lastFile) << '\n';
     for (const auto& pos : app.readingPositions)
         f << "read=" << pos.line << ' ' << pos.offset << ' ' << std::quoted(pos.path) << '\n';
@@ -1162,10 +1166,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (app->findOpen) findClose(*app);
 
         const bool extend = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (app->tab().mode == Mode::Preview) {
-            const bool editLink = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             int link = previewLinkAt(*app, x, y);
-            if (link >= 0 && !extend && !editLink) { openPreviewLink(*app, link); return 0; }
+            if (link >= 0 && !extend && !ctrl) { openPreviewLink(*app, link); return 0; }
+        } else if (ctrl && !extend) {
+            std::wstring target;
+            if (srcLinkAt(*app, x, y, &target)) { openLinkTarget(*app, std::move(target)); return 0; }
         }
         edMouseDown(*app, x, y, extend);
         positionIme(*app);
@@ -1182,7 +1189,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_SIZEWE));
                 return TRUE;
             }
-            if (previewLinkAt(*app, x, y) >= 0) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if ((!ctrl && previewLinkAt(*app, x, y) >= 0) ||
+                (ctrl && srcLinkAt(*app, x, y))) {
                 SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_HAND));
                 return TRUE;
             }
@@ -1236,14 +1245,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int hTab = (hit.action == ChromeAction::SelectTab || hit.action == ChromeAction::CloseTab) ? hit.index : -1;
         int closeTab = hit.action == ChromeAction::CloseTab ? hit.index : -1;
         bool sash = onOutlineSash(*app, x, y);
+        std::wstring hLink;
+        if (app->hasTab()) {
+            if (app->tab().mode == Mode::Preview) {
+                int li = previewLinkAt(*app, x, y);
+                if (li >= 0 && (size_t)li < app->tab().doc.links.size())
+                    hLink = app->tab().doc.links[(size_t)li];
+            } else if (GetKeyState(VK_CONTROL) & 0x8000) {
+                srcLinkAt(*app, x, y, &hLink);
+            }
+        }
 
         if (nc != app->ncHover || hover != app->hoverBtn || hTab != app->hoverTab ||
-            closeTab != app->hoverCloseTab || sash != app->hoverSash) {
+            closeTab != app->hoverCloseTab || sash != app->hoverSash || hLink != app->hoverLink) {
             app->ncHover = nc;
             app->hoverBtn = hover;
             app->hoverTab = hTab;
             app->hoverCloseTab = closeTab;
             app->hoverSash = sash;
+            app->hoverLink = std::move(hLink);
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
@@ -1438,10 +1458,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
     if (!hwnd) return 1;
 
     app.pendingFile = openArg;
+    loadState(app);
     applyWindowChrome(hwnd, app.themeDark);
     ShowWindow(hwnd, nShow);
     UpdateWindow(hwnd);
-    loadState(app);
     PostMessageW(hwnd, WM_APP_INIT, 0, 0);
     SetTimer(hwnd, 2, 530, nullptr);
 

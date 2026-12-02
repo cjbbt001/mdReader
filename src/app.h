@@ -17,7 +17,7 @@ struct App {
     ComPtr<ID2D1HwndRenderTarget> rt;
 
     ComPtr<ID2D1SolidColorBrush> brShell, brBg, brPanel, brSurface, brSurfaceStrong, brBorder,
-        brText, brMuted, brFaint, brCodeBg, brCodeText, brQuote, brQuoteBg,
+        brText, brMuted, brFaint, brCodeBg, brCodeText, brQuote,
         brTableHead, brTableLine, brThumb, brSel, brHilite, brHiliteBorder,
         brKw, brStr, brCom, brNum;
 
@@ -81,6 +81,7 @@ struct App {
     int hoverTab = -1;
     int hoverCloseTab = -1;
     bool hoverSash = false;
+    std::wstring hoverLink;
     bool dragThumb = false;
     float dragGrab = 0.f;
     bool dragOutline = false;
@@ -129,6 +130,8 @@ bool previewHitEditor(App& app, float x, float y, Pos& pos);
 bool previewMoveVertical(App& app, int deltaRows, bool extend);
 int previewLinkAt(App& app, float x, float y);
 void openPreviewLink(App& app, int id);
+void openLinkTarget(App& app, std::wstring target);
+bool srcLinkAt(App& app, float x, float y, std::wstring* out = nullptr);
 bool previewCaretPoint(App& app, float& x, float& y, float& height);
 void revealPreviewCaret(App& app, bool scrollVertically = true);
 void drawPreviewEditor(App& app);

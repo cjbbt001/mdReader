@@ -407,7 +407,8 @@ bool parseText(const std::wstring& text, Doc& doc, std::vector<SourceStyle>* sty
     MD_PARSER parser = {};
     parser.abi_version = 0;
     parser.flags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS |
-                   MD_FLAG_PERMISSIVEURLAUTOLINKS | MD_FLAG_NOHTML;
+                   MD_FLAG_PERMISSIVEURLAUTOLINKS | MD_FLAG_PERMISSIVEWWWAUTOLINKS |
+                   MD_FLAG_PERMISSIVEEMAILAUTOLINKS | MD_FLAG_NOHTML;
     parser.enter_block = onEnterBlock;
     parser.leave_block = onLeaveBlock;
     parser.enter_span = onEnterSpan;

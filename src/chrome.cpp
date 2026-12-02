@@ -408,7 +408,11 @@ void drawStatus(App& app) {
     app.rt->DrawText(left.c_str(), (UINT32)left.size(), app.fmtStatus.get(),
                      rect(14.f, y, leftMax, app.vh), app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
-    if (app.hasTab() && !app.tab().path.empty() && app.vw > 520.f) {
+    if (!app.hoverLink.empty() && app.vw > 520.f) {
+        app.rt->DrawText(app.hoverLink.c_str(), (UINT32)app.hoverLink.size(), app.fmtStatusMid.get(),
+                         rect(leftMax + 12.f, y, app.vw - 102.f, app.vh),
+                         app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    } else if (app.hasTab() && !app.tab().path.empty() && app.vw > 520.f) {
         app.rt->DrawText(app.tab().path.c_str(), (UINT32)app.tab().path.size(), app.fmtStatusMid.get(),
                          rect(leftMax + 12.f, y, app.vw - 102.f, app.vh),
                          app.brFaint.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);

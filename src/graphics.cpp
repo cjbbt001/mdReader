@@ -370,7 +370,7 @@ void releaseTarget(App& app) {
     ComPtr<ID2D1SolidColorBrush>* brushes[] = {
         &app.brShell, &app.brBg, &app.brPanel, &app.brSurface, &app.brSurfaceStrong, &app.brBorder,
         &app.brText, &app.brMuted, &app.brFaint, &app.brCodeBg, &app.brCodeText, &app.brQuote,
-        &app.brQuoteBg, &app.brTableHead, &app.brTableLine, &app.brThumb, &app.brSel,
+        &app.brTableHead, &app.brTableLine, &app.brThumb, &app.brSel,
         &app.brHilite, &app.brHiliteBorder, &app.brKw, &app.brStr, &app.brCom, &app.brNum,
     };
     for (auto* b : brushes) b->reset();
@@ -396,7 +396,7 @@ void createTarget(App& app) {
     ComPtr<ID2D1SolidColorBrush>* brushes[] = {
         &app.brShell, &app.brBg, &app.brPanel, &app.brSurface, &app.brSurfaceStrong, &app.brBorder,
         &app.brText, &app.brMuted, &app.brFaint, &app.brCodeBg, &app.brCodeText, &app.brQuote,
-        &app.brQuoteBg, &app.brTableHead, &app.brTableLine, &app.brThumb, &app.brSel,
+        &app.brTableHead, &app.brTableLine, &app.brThumb, &app.brSel,
         &app.brHilite, &app.brHiliteBorder, &app.brKw, &app.brStr, &app.brCom, &app.brNum,
     };
     for (auto* b : brushes) app.rt->CreateSolidColorBrush(rgb(0), b->put());
@@ -418,7 +418,6 @@ void applyTheme(App& app) {
     app.brCodeBg->SetColor(app.th.codeBg);
     app.brCodeText->SetColor(app.th.codeText);
     app.brQuote->SetColor(app.th.quoteBar);
-    app.brQuoteBg->SetColor(app.th.quoteBg);
     app.brTableHead->SetColor(app.th.tableHead);
     app.brTableLine->SetColor(app.th.tableLine);
     app.brThumb->SetColor(app.th.thumb);

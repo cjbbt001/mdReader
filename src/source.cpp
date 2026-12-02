@@ -194,6 +194,57 @@ void srcHitTestPoint(App& app, float x, float y, Pos* p) {
     p->col = col;
 }
 
+bool srcLinkAt(App& app, float x, float y, std::wstring* out) {
+    if (!app.hasTab() || app.tab().mode != Mode::Source || app.findOpen) return false;
+    D2D1_RECT_F card = app.mainCardRect();
+    if (x < srcTextLeft(app) || x >= card.right || y < card.top || y >= card.bottom) return false;
+    Pos pos;
+    srcHitTestPoint(app, x, y, &pos);
+    const std::wstring& line = app.tab().ed.line(pos.line);
+    const size_t n = line.size();
+    const size_t col = (size_t)std::clamp(pos.col, 0, (int)n);
+
+    // 1. Markdown inline link [label](target)
+    size_t i = 0;
+    while (i < n) {
+        size_t lb = line.find(L'[', i);
+        if (lb == std::wstring::npos) break;
+        size_t rb = line.find(L"](", lb + 1);
+        if (rb == std::wstring::npos) break;
+        size_t rp = line.find(L')', rb + 2);
+        if (rp == std::wstring::npos) break;
+        if (col >= lb && col <= rp && (lb == 0 || line[lb - 1] != L'!')) {
+            std::wstring target = line.substr(rb + 2, rp - (rb + 2));
+            size_t sp = target.find_first_of(L" \t");
+            if (sp != std::wstring::npos) target.resize(sp);
+            if (!target.empty()) {
+                if (out) *out = std::move(target);
+                return true;
+            }
+        }
+        i = rp + 1;
+    }
+
+    // 2. Bare URL (http://, https://, www., mailto:)
+    auto isUrlChar = [](wchar_t c) {
+        return !iswspace(c) && c != L'<' && c != L'>' && c != L'"' && c != L'\'' && c != L'(' && c != L')';
+    };
+    if (col < n && isUrlChar(line[col])) {
+        size_t a = col, b = col;
+        while (a > 0 && isUrlChar(line[a - 1])) --a;
+        while (b < n && isUrlChar(line[b])) ++b;
+        while (b > a && (line[b - 1] == L'.' || line[b - 1] == L',' || line[b - 1] == L';' || line[b - 1] == L':'))
+            --b;
+        std::wstring tok = line.substr(a, b - a);
+        if (_wcsnicmp(tok.c_str(), L"https://", 8) == 0 || _wcsnicmp(tok.c_str(), L"http://", 7) == 0 ||
+            _wcsnicmp(tok.c_str(), L"www.", 4) == 0 || _wcsnicmp(tok.c_str(), L"mailto:", 7) == 0) {
+            if (out) *out = std::move(tok);
+            return true;
+        }
+    }
+    return false;
+}
+
 void srcMoveVertical(App& app, int deltaRows, bool extend) {
     if (!app.hasTab() || deltaRows == 0) return;
     srcSyncLayout(app);
@@ -319,7 +370,7 @@ void srcDraw(App& app) {
     if (app.caretOn && !app.findOpen && GetFocus() == app.hwnd) {
         float cx = 0.f, cy = 0.f, ch = kLineH;
         if (srcCaretPoint(app, cx, cy, ch) && cy + ch >= card.top && cy <= card.bottom) {
-            app.rt->FillRectangle(rect(cx, cy + 2.f, cx + 1.5f, cy + ch - 2.f), app.brText.get());
+            app.rt->FillRectangle(rect(cx, cy + 3.5f, cx + 1.35f, cy + ch - 3.f), app.brText.get());
         }
     }
 }
