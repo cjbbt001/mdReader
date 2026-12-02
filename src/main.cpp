@@ -541,6 +541,14 @@ bool saveTab(App& app) {
         if (answer != IDYES) return false;
     }
     if (!writeAllText(t.path, documentText(t), &*disk, &t.fileStamp)) {
+        DWORD attrs = GetFileAttributesW(t.path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+            int ans = MessageBoxW(app.hwnd,
+                L"当前文件为只读，无法直接覆盖。\n\n是否另存为新文件？",
+                L"MdReader", MB_YESNO | MB_ICONWARNING);
+            if (ans == IDYES) return saveTabAs(app);
+            return false;
+        }
         MessageBoxW(app.hwnd, L"保存失败", L"MdReader", MB_ICONWARNING);
         return false;
     }
@@ -773,7 +781,14 @@ void applyFormat(App& app, int action) {
     case ChromeAction::Bold: ed.wrapSelection(L"**", L"**"); break;
     case ChromeAction::Italic: ed.wrapSelection(L"*", L"*"); break;
     case ChromeAction::Strike: ed.wrapSelection(L"~~", L"~~"); break;
-    case ChromeAction::Code: ed.wrapSelection(L"`", L"`"); break;
+    case ChromeAction::Code: {
+        Pos a, b;
+        ed.selRange(&a, &b);
+        bool fenced = (a.line != b.line) || ed.line(ed.caret.line).empty();
+        if (fenced) ed.wrapSelection(L"```\n", L"\n```");
+        else ed.wrapSelection(L"`", L"`");
+        break;
+    }
     case ChromeAction::H1: ed.prefixLines(L"# "); break;
     case ChromeAction::H2: ed.prefixLines(L"## "); break;
     case ChromeAction::H3: ed.prefixLines(L"### "); break;
@@ -1168,6 +1183,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         const bool extend = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (app->tab().mode == Mode::Preview) {
+            if (!extend && ctrl) {
+                std::wstring target;
+                if (previewEditLinkAt(*app, x, y, &target)) { openLinkTarget(*app, std::move(target)); return 0; }
+            }
             int link = previewLinkAt(*app, x, y);
             if (link >= 0 && !extend && !ctrl) { openPreviewLink(*app, link); return 0; }
         } else if (ctrl && !extend) {
@@ -1191,7 +1210,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if ((!ctrl && previewLinkAt(*app, x, y) >= 0) ||
-                (ctrl && srcLinkAt(*app, x, y))) {
+                (ctrl && (previewEditLinkAt(*app, x, y) || srcLinkAt(*app, x, y)))) {
                 SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_HAND));
                 return TRUE;
             }
@@ -1247,11 +1266,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         bool sash = onOutlineSash(*app, x, y);
         std::wstring hLink;
         if (app->hasTab()) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if (app->tab().mode == Mode::Preview) {
-                int li = previewLinkAt(*app, x, y);
-                if (li >= 0 && (size_t)li < app->tab().doc.links.size())
-                    hLink = app->tab().doc.links[(size_t)li];
-            } else if (GetKeyState(VK_CONTROL) & 0x8000) {
+                if (ctrl && previewEditLinkAt(*app, x, y, &hLink)) {
+                    // hover link inside inline-edited block while holding Ctrl
+                } else {
+                    int li = previewLinkAt(*app, x, y);
+                    if (li >= 0 && (size_t)li < app->tab().doc.links.size())
+                        hLink = app->tab().doc.links[(size_t)li];
+                }
+            } else if (ctrl) {
                 srcLinkAt(*app, x, y, &hLink);
             }
         }

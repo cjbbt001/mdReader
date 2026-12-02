@@ -386,9 +386,13 @@ bool previewMouseDown(App& app, float x, float y, bool extend) {
 }
 
 int previewLinkAt(App& app, float x, float y) {
-    if (!app.hasTab() || app.tab().mode != Mode::Preview || app.findOpen ||
+    if (!app.hasTab() || app.tab().mode != Mode::Preview ||
         x < app.contentLeft() || x >= app.contentRight() ||
         y < app.contentTop() || y >= app.cardBottom()) return -1;
+    if (app.findOpen) {
+        const auto bar = findBarRect(app);
+        if (x >= bar.left && x <= bar.right && y >= bar.top && y <= bar.bottom) return -1;
+    }
     if (app.showToolbar) {
         const auto pill = floatingToolbarRect(app);
         if (x >= pill.left && x <= pill.right && y >= pill.top && y <= pill.bottom) return -1;
@@ -410,6 +414,13 @@ int previewLinkAt(App& app, float x, float y) {
         return -1;
     }
     return linkAt(block.runs, item->tl.get(), x - item->x, localY - item->y);
+}
+
+bool previewEditLinkAt(App& app, float x, float y, std::wstring* out) {
+    if (!app.hasTab() || app.tab().mode != Mode::Preview || app.tab().lay.edit.block < 0) return false;
+    Pos pos;
+    if (!previewHitEditor(app, x, y, pos)) return false;
+    return linkInLineAt(app.tab().ed.line(pos.line), pos.col, out);
 }
 
 void openLinkTarget(App& app, std::wstring target) {

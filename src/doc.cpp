@@ -373,6 +373,87 @@ int onText(MD_TEXTTYPE t, const MD_CHAR* s, MD_SIZE n, void* ud) {
     return 0;
 }
 
+void autolinkRuns(std::vector<Run>& runs, std::vector<std::wstring>& links) {
+    auto isUrlChar = [](wchar_t c) {
+        if (c <= 0x20 || c >= 0x80) return false;
+        switch (c) {
+        case L'<': case L'>': case L'"': case L'\'': case L'`':
+        case L'[': case L']': case L'{': case L'}': case L'\\': case L'|':
+            return false;
+        default:
+            return true;
+        }
+    };
+    auto matchScheme = [](const std::wstring& s, size_t i) -> size_t {
+        if (s.size() - i >= 8 && _wcsnicmp(s.c_str() + i, L"https://", 8) == 0) return 8;
+        if (s.size() - i >= 7 && _wcsnicmp(s.c_str() + i, L"http://", 7) == 0) return 7;
+        if (s.size() - i >= 7 && _wcsnicmp(s.c_str() + i, L"mailto:", 7) == 0) return 7;
+        if (s.size() - i >= 4 && _wcsnicmp(s.c_str() + i, L"www.", 4) == 0) {
+            if (i == 0 || s[i - 1] >= 0x80 || (!iswalnum(s[i - 1]) && s[i - 1] != L'.' && s[i - 1] != L'/'))
+                return 4;
+        }
+        return 0;
+    };
+
+    std::vector<Run> out;
+    out.reserve(runs.size());
+    for (auto& r : runs) {
+        if (r.link >= 0 || r.code || r.text.size() < 7) {
+            out.push_back(std::move(r));
+            continue;
+        }
+        const std::wstring& s = r.text;
+        size_t pos = 0, i = 0;
+        bool split = false;
+        while (i < s.size()) {
+            size_t pref = matchScheme(s, i);
+            if (!pref || i + pref >= s.size() || !isUrlChar(s[i + pref])) {
+                ++i;
+                continue;
+            }
+            size_t j = i + pref;
+            int parens = 0;
+            while (j < s.size() && isUrlChar(s[j])) {
+                if (s[j] == L'(') { ++parens; }
+                else if (s[j] == L')') {
+                    if (parens == 0) break;
+                    --parens;
+                }
+                ++j;
+            }
+            while (j > i + pref) {
+                wchar_t tail = s[j - 1];
+                if (tail == L'.' || tail == L',' || tail == L';' || tail == L':' ||
+                    tail == L'!' || tail == L'?')
+                    --j;
+                else
+                    break;
+            }
+            if (j <= i + pref) { i += pref; continue; }
+            if (i > pos) {
+                Run before = r;
+                before.text = s.substr(pos, i - pos);
+                out.push_back(std::move(before));
+            }
+            Run linkRun = r;
+            linkRun.text = s.substr(i, j - i);
+            linkRun.link = (int)links.size();
+            links.push_back(linkRun.text);
+            out.push_back(std::move(linkRun));
+            pos = i = j;
+            split = true;
+        }
+        if (!split) {
+            out.push_back(std::move(r));
+        } else if (pos < s.size()) {
+            Run after = r;
+            after.text = s.substr(pos);
+            out.push_back(std::move(after));
+        }
+    }
+    runs = std::move(out);
+}
+
 }  // namespace
 
 bool parseText(const std::wstring& text, Doc& doc, std::vector<SourceStyle>* styles) {
@@ -454,6 +535,12 @@ bool parseText(const std::wstring& text, Doc& doc, std::vector<SourceStyle>* sty
         doc.blocks.push_back(std::move(block));
     }
     fillUntil(lineCount);
+    for (auto& block : doc.blocks) {
+        if (!block.runs.empty()) autolinkRuns(block.runs, doc.links);
+        for (auto& row : block.cells)
+            for (auto& cell : row)
+                if (!cell.empty()) autolinkRuns(cell, doc.links);
+    }
     return true;
 }
 

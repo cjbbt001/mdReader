@@ -194,15 +194,9 @@ void srcHitTestPoint(App& app, float x, float y, Pos* p) {
     p->col = col;
 }
 
-bool srcLinkAt(App& app, float x, float y, std::wstring* out) {
-    if (!app.hasTab() || app.tab().mode != Mode::Source || app.findOpen) return false;
-    D2D1_RECT_F card = app.mainCardRect();
-    if (x < srcTextLeft(app) || x >= card.right || y < card.top || y >= card.bottom) return false;
-    Pos pos;
-    srcHitTestPoint(app, x, y, &pos);
-    const std::wstring& line = app.tab().ed.line(pos.line);
+bool linkInLineAt(const std::wstring& line, int colIn, std::wstring* out) {
     const size_t n = line.size();
-    const size_t col = (size_t)std::clamp(pos.col, 0, (int)n);
+    const size_t col = (size_t)std::clamp(colIn, 0, (int)n);
 
     // 1. Markdown inline link [label](target)
     size_t i = 0;
@@ -225,15 +219,25 @@ bool srcLinkAt(App& app, float x, float y, std::wstring* out) {
         i = rp + 1;
     }
 
-    // 2. Bare URL (http://, https://, www., mailto:)
+    // 2. Bare URL (http://, https://, www., mailto:) — stop cleanly at CJK/fullwidth punctuation
     auto isUrlChar = [](wchar_t c) {
-        return !iswspace(c) && c != L'<' && c != L'>' && c != L'"' && c != L'\'' && c != L'(' && c != L')';
+        if (c <= 0x20 || c >= 0x80) return false;
+        switch (c) {
+        case L'<': case L'>': case L'"': case L'\'': case L'`':
+        case L'[': case L']': case L'{': case L'}': case L'\\': case L'|':
+            return false;
+        default:
+            return true;
+        }
     };
     if (col < n && isUrlChar(line[col])) {
         size_t a = col, b = col;
         while (a > 0 && isUrlChar(line[a - 1])) --a;
         while (b < n && isUrlChar(line[b])) ++b;
-        while (b > a && (line[b - 1] == L'.' || line[b - 1] == L',' || line[b - 1] == L';' || line[b - 1] == L':'))
+        while (a < b && line[a] == L'(') ++a;
+        while (b > a && (line[b - 1] == L'.' || line[b - 1] == L',' || line[b - 1] == L';' ||
+                         line[b - 1] == L':' || line[b - 1] == L'!' || line[b - 1] == L'?' ||
+                         line[b - 1] == L')'))
             --b;
         std::wstring tok = line.substr(a, b - a);
         if (_wcsnicmp(tok.c_str(), L"https://", 8) == 0 || _wcsnicmp(tok.c_str(), L"http://", 7) == 0 ||
@@ -243,6 +247,15 @@ bool srcLinkAt(App& app, float x, float y, std::wstring* out) {
         }
     }
     return false;
+}
+
+bool srcLinkAt(App& app, float x, float y, std::wstring* out) {
+    if (!app.hasTab() || app.tab().mode != Mode::Source || app.findOpen) return false;
+    D2D1_RECT_F card = app.mainCardRect();
+    if (x < srcTextLeft(app) || x >= card.right || y < card.top || y >= card.bottom) return false;
+    Pos pos;
+    srcHitTestPoint(app, x, y, &pos);
+    return linkInLineAt(app.tab().ed.line(pos.line), pos.col, out);
 }
 
 void srcMoveVertical(App& app, int deltaRows, bool extend) {
