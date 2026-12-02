@@ -104,6 +104,7 @@ struct Tab {
     Editor ed;
 
     std::wstring path, name;
+    std::wstring draftImgDir;
     FileStamp fileStamp;
     bool diskChanged = false;
     bool dirty = false;

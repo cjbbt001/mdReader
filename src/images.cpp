@@ -91,16 +91,27 @@ void decodeThread(std::wstring path) {
 std::wstring resolveImagePath(const Tab& t, const std::wstring& src) {
     if (src.empty()) return std::wstring();
     std::wstring s = src;
-    if (s.rfind(L"file://", 0) == 0) {
+    if (_wcsnicmp(s.c_str(), L"file://", 7) == 0) {
+        wchar_t buf[1024] = L"";
+        DWORD len = 1024;
+        if (SUCCEEDED(PathCreateFromUrlW(s.c_str(), buf, &len, 0))) return buf;
         s = s.substr(7);
-        UrlUnescapeW(s.data(), nullptr, nullptr, URL_UNESCAPE_INPLACE | URL_UNESCAPE_AS_UTF8);
-        s.resize(wcslen(s.c_str()));
+    } else {
+        DWORD len = (DWORD)s.size() + 1;
+        std::wstring unescaped(len, L'\0');
+        if (SUCCEEDED(UrlUnescapeW(const_cast<wchar_t*>(s.c_str()), unescaped.data(), &len, URL_UNESCAPE_AS_UTF8))) {
+            unescaped.resize(len);
+            s = std::move(unescaped);
+        }
     }
-    if (s.size() > 2 && s[1] == L':') return s;  // absolute drive path
+    for (wchar_t& ch : s) if (ch == L'/') ch = L'\\';
+    if (t.path.empty() && !t.draftImgDir.empty() && _wcsnicmp(s.c_str(), L".draft\\", 7) == 0)
+        return t.draftImgDir + s.substr(7);
+    if ((s.size() >= 2 && s[1] == L':') || (s.size() >= 2 && s[0] == L'\\' && s[1] == L'\\'))
+        return s;
     size_t slash = t.path.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return s;
-    std::wstring dir = t.path.substr(0, slash + 1);
-    std::wstring joined = dir + s;
+    std::wstring joined = t.path.substr(0, slash + 1) + s;
     wchar_t full[1024];
     if (GetFullPathNameW(joined.c_str(), 1024, full, nullptr)) return full;
     return joined;

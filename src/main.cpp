@@ -3,6 +3,7 @@
 #include "files.h"
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <algorithm>
@@ -175,18 +176,90 @@ bool isImageExt(const std::wstring& path) {
     return false;
 }
 
+std::wstring encodeMdLinkPath(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 8);
+    for (wchar_t c : s) {
+        if (c == L'\\') out += L'/';
+        else if (c == L' ') out += L"%20";
+        else if (c == L'(') out += L"%28";
+        else if (c == L')') out += L"%29";
+        else out += c;
+    }
+    return out;
+}
+
+std::wstring decodeMdLinkPath(const std::wstring& s) {
+    if (s.empty()) return {};
+    DWORD len = (DWORD)s.size() + 1;
+    std::wstring out(len, L'\0');
+    if (SUCCEEDED(UrlUnescapeW(const_cast<wchar_t*>(s.c_str()), out.data(), &len, URL_UNESCAPE_AS_UTF8))) {
+        out.resize(len);
+        return out;
+    }
+    return s;
+}
+
+bool assetsDirForPath(const std::wstring& docPath, std::wstring* dir, std::wstring* rel) {
+    size_t slash = docPath.find_last_of(L"\\/");
+    std::wstring base = (slash == std::wstring::npos) ? std::wstring() : docPath.substr(0, slash + 1);
+    std::wstring name = (slash == std::wstring::npos) ? docPath : docPath.substr(slash + 1);
+    size_t dot = name.find_last_of(L'.');
+    std::wstring stem = (dot == std::wstring::npos || dot == 0) ? name : name.substr(0, dot);
+    std::wstring folder = stem.empty() ? L"assets" : (stem + L".assets");
+    std::wstring fullFolder = base + folder;
+    if (!CreateDirectoryW(fullFolder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+        return false;
+    *dir = fullFolder + L"\\";
+    *rel = encodeMdLinkPath(folder) + L"/";
+    return true;
+}
+
+bool ensureDraftImgDir(Tab& tab) {
+    if (!tab.draftImgDir.empty()) return true;
+    wchar_t tmp[MAX_PATH] = L"";
+    DWORD n = GetTempPathW(MAX_PATH, tmp);
+    if (!n || n >= MAX_PATH) return false;
+    static unsigned seq = 0;
+    std::wstring dir = std::wstring(tmp) + L"MdReader-draft-" +
+                       std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++seq);
+    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+        return false;
+    tab.draftImgDir = dir + L"\\";
+    return true;
+}
+
+void cleanupDraftImgDir(Tab& tab) {
+    if (tab.draftImgDir.empty()) return;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hf = FindFirstFileW((tab.draftImgDir + L"*").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0)
+                DeleteFileW((tab.draftImgDir + fd.cFileName).c_str());
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    std::wstring dir = tab.draftImgDir;
+    if (!dir.empty() && dir.back() == L'\\') dir.pop_back();
+    RemoveDirectoryW(dir.c_str());
+    tab.draftImgDir.clear();
+}
+
 bool attachmentDir(App& app, std::wstring* dir, std::wstring* rel) {
-    if (!app.hasTab() || app.tab().path.empty()) {
-        MessageBoxW(app.hwnd, L"先将文档保存到磁盘，图片会存到同级目录的 attachment 文件夹。",
-                    L"MdReader", MB_ICONINFORMATION);
+    if (!app.hasTab()) return false;
+    Tab& tab = app.tab();
+    if (tab.path.empty()) {
+        if (!ensureDraftImgDir(tab)) return false;
+        *dir = tab.draftImgDir;
+        *rel = L".draft/";
+        return true;
+    }
+    if (!assetsDirForPath(tab.path, dir, rel)) {
+        MessageBoxW(app.hwnd, L"无法在当前目录创建图片文件夹，请先将文档另存到可写目录。",
+                    L"MdReader", MB_ICONWARNING);
         return false;
     }
-    const std::wstring& p = app.tab().path;
-    size_t slash = p.find_last_of(L"\\/");
-    std::wstring base = (slash == std::wstring::npos) ? std::wstring() : p.substr(0, slash + 1);
-    *dir = base + L"attachment\\";
-    *rel = L"attachment/";
-    CreateDirectoryW((base + L"attachment").c_str(), nullptr);
     return true;
 }
 
@@ -218,6 +291,97 @@ void insertImageRef(App& app, const std::wstring& relLink) {
     edInsertText(app, line + L'\n');
 }
 
+bool insertImageFile(App& app, const std::wstring& srcFile) {
+    if (!app.hasTab()) newTab(app, L"", L"");
+    std::wstring dir, rel;
+    if (!attachmentDir(app, &dir, &rel)) return false;
+    std::wstring name = uniqueAttachName(dir, fileNameOf(srcFile));
+    if (!CopyFileW(srcFile.c_str(), (dir + name).c_str(), TRUE)) return false;
+    insertImageRef(app, rel + encodeMdLinkPath(name));
+    return true;
+}
+
+void migrateDraftImages(Tab& tab, const std::wstring& destDocPath) {
+    if (tab.draftImgDir.empty()) return;
+    const std::wstring prefix = L".draft/";
+    bool hasRef = false;
+    for (const auto& l : tab.ed.lines) {
+        if (l.find(prefix) != std::wstring::npos) { hasRef = true; break; }
+    }
+    if (!hasRef) { cleanupDraftImgDir(tab); return; }
+
+    std::wstring dir, rel;
+    if (!assetsDirForPath(destDocPath, &dir, &rel)) return;
+
+    std::vector<std::pair<std::wstring, std::wstring>> moved;
+    auto resolveMoved = [&](const std::wstring& encodedName) -> std::wstring {
+        for (const auto& kv : moved) if (kv.first == encodedName) return kv.second;
+        std::wstring rawName = decodeMdLinkPath(encodedName);
+        std::wstring src = tab.draftImgDir + rawName;
+        if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
+        std::wstring finalName = uniqueAttachName(dir, rawName);
+        std::wstring dst = dir + finalName;
+        if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED)) return {};
+        std::wstring replacement = rel + encodeMdLinkPath(finalName);
+        moved.push_back({encodedName, replacement});
+        return replacement;
+    };
+
+    bool changed = false;
+    for (auto& l : tab.ed.lines) {
+        size_t pos = 0;
+        while ((pos = l.find(prefix, pos)) != std::wstring::npos) {
+            size_t end = pos + prefix.size();
+            while (end < l.size() && l[end] != L')' && !iswspace(l[end]) && l[end] != L'"' && l[end] != L'\'')
+                ++end;
+            std::wstring encodedName = l.substr(pos + prefix.size(), end - (pos + prefix.size()));
+            std::wstring rep = resolveMoved(encodedName);
+            if (!rep.empty()) {
+                l.replace(pos, end - pos, rep);
+                pos += rep.size();
+                changed = true;
+            } else {
+                pos = end;
+            }
+        }
+    }
+    cleanupDraftImgDir(tab);
+    if (changed) {
+        tab.ed.touch();
+        updateCharCount(tab);
+        parseText(tab.ed.text(), tab.doc);
+        buildToc(tab.doc, tab.toc);
+        tab.previewStale = false;
+        tab.src.invalidate();
+    }
+}
+
+void pickAndInsertImages(App& app) {
+    std::vector<wchar_t> buf(32768, L'\0');
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = app.hwnd;
+    ofn.lpstrFilter = L"图片文件\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.tif;*.tiff\0所有文件\0*.*\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = (DWORD)buf.size();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    const wchar_t* p = buf.data();
+    std::wstring first = p;
+    p += first.size() + 1;
+    if (*p == L'\0') {
+        insertImageFile(app, first);
+    } else {
+        if (!first.empty() && first.back() != L'\\') first += L'\\';
+        while (*p) {
+            std::wstring name = p;
+            insertImageFile(app, first + name);
+            p += name.size() + 1;
+        }
+    }
+}
+
 bool pasteImageFiles(App& app) {
     if (!OpenClipboard(app.hwnd)) return false;
     HANDLE h = GetClipboardData(CF_HDROP);
@@ -233,12 +397,7 @@ bool pasteImageFiles(App& app) {
     CloseClipboard();
     if (files.empty()) return false;
 
-    std::wstring dir, rel;
-    if (!attachmentDir(app, &dir, &rel)) return true;
-    for (const auto& f : files) {
-        std::wstring name = uniqueAttachName(dir, fileNameOf(f));
-        if (CopyFileW(f.c_str(), (dir + name).c_str(), TRUE)) insertImageRef(app, rel + name);
-    }
+    for (const auto& f : files) insertImageFile(app, f);
     return true;
 }
 
@@ -264,7 +423,7 @@ bool pastePngStream(App& app) {
     if (!f) return true;
     f.write((const char*)bytes.data(), (std::streamsize)bytes.size());
     f.close();
-    insertImageRef(app, rel + name);
+    insertImageRef(app, rel + encodeMdLinkPath(name));
     return true;
 }
 
@@ -272,7 +431,7 @@ bool pasteDib(App& app) {
     std::wstring dir, rel;
     if (!attachmentDir(app, &dir, &rel)) return true;
     std::wstring name = uniqueAttachName(dir, timestampImageName());
-    if (saveClipboardImage(app.hwnd, dir + name)) insertImageRef(app, rel + name);
+    if (saveClipboardImage(app.hwnd, dir + name)) insertImageRef(app, rel + encodeMdLinkPath(name));
     return true;
 }
 
@@ -490,6 +649,7 @@ void closeTab(App& app, int index) {
     if (index < 0 || index >= (int)app.tabs.size() || !confirmClose(app, index)) return;
     if (app.active == index) finishPreviewEdit(app);
     rememberReadingPosition(app, app.tabs[(size_t)index]);
+    cleanupDraftImgDir(app.tabs[(size_t)index]);
     app.tabs.erase(app.tabs.begin() + index);
     if (app.tabs.empty()) app.active = -1;
     else if (app.active >= (int)app.tabs.size()) app.active = (int)app.tabs.size() - 1;
@@ -571,6 +731,7 @@ bool saveTabAs(App& app) {
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     ofn.lpstrDefExt = L"md";
     if (!GetSaveFileNameW(&ofn)) return false;
+    migrateDraftImages(t, buf);
     if (!writeAllText(buf, documentText(t), nullptr, &t.fileStamp)) {
         MessageBoxW(app.hwnd, L"保存失败", L"MdReader", MB_ICONWARNING);
         return false;
@@ -580,6 +741,7 @@ bool saveTabAs(App& app) {
     app.lastFile = t.path;
     t.dirty = t.diskChanged = t.ed.modified = false;
     if (t.mode == Mode::Preview) reflowAnchor(app);
+    else srcSyncLayout(app);
     InvalidateRect(app.hwnd, nullptr, FALSE);
     return true;
 }
@@ -795,7 +957,7 @@ void applyFormat(App& app, int action) {
     case ChromeAction::List: ed.prefixLines(L"- "); break;
     case ChromeAction::Quote: ed.prefixLines(L"> "); break;
     case ChromeAction::Link: ed.wrapSelection(L"[", L"](https://)"); break;
-    case ChromeAction::Image: ed.wrapSelection(L"![", L"](image.png)"); break;
+    case ChromeAction::Image: pickAndInsertImages(app); return;
     default: return;
     }
     updatePreviewEditor(app, true);
@@ -1379,7 +1541,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         for (UINT i = 0; i < n; ++i) {
             wchar_t path[1024] = L"";
             DragQueryFileW(hd, i, path, 1024);
-            openPath(*app, path);
+            if (isImageExt(path)) insertImageFile(*app, path);
+            else openPath(*app, path);
         }
         DragFinish(hd);
         return 0;
@@ -1411,7 +1574,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         for (int i = 0; i < (int)app->tabs.size(); ++i)
             if (!confirmClose(*app, i)) { app->closing = false; return 0; }
         if (app->hasTab()) finishPreviewEdit(*app);
-        for (const auto& tab : app->tabs) rememberReadingPosition(*app, tab);
+        for (auto& tab : app->tabs) {
+            rememberReadingPosition(*app, tab);
+            cleanupDraftImgDir(tab);
+        }
         if (prevActive >= 0 && prevActive < (int)app->tabs.size() && !app->tabs[(size_t)prevActive].path.empty())
             app->lastFile = app->tabs[(size_t)prevActive].path;
         else if (!prevLast.empty())
