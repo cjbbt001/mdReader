@@ -5,19 +5,12 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <shlobj.h>
-#include <string>
-#include <fstream>
-#include <sstream>
 #include <algorithm>
 #include <cmath>
-#include <imm.h>
+#include <fstream>
 #include <iomanip>
-
-float srcGutterW(const App& app);
-void srcHitTestPoint(App& app, float x, float y, Pos* p);
-float srcCaretX(App& app);
-float srcCaretY(App& app);
-float srcLineHeight();
+#include <imm.h>
+#include <sstream>
 
 namespace {
 
@@ -41,7 +34,7 @@ std::wstring statePath() {
 }
 
 UINT dpiOf(HWND h) {
-    typedef UINT(WINAPI * Fn)(HWND);
+    using Fn = UINT(WINAPI*)(HWND);
     static Fn fn = (Fn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
     UINT d = fn ? fn(h) : 96;
     return d ? d : 96;
@@ -56,27 +49,19 @@ bool systemDark() {
     return v == 0;
 }
 
-// Windows 11 draws the rounded outline for us; without the caption we still
-// want the corners and the 1px border it paints around them.
-void applyWindowShape(HWND h) {
-    typedef HRESULT(WINAPI * Fn)(HWND, DWORD, LPCVOID, DWORD);
+void setDwmAttr(HWND h, DWORD attr, const void* val, DWORD sz) {
+    using Fn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
     static HMODULE mod = LoadLibraryW(L"dwmapi.dll");
     static Fn fn = mod ? (Fn)GetProcAddress(mod, "DwmSetWindowAttribute") : nullptr;
-    if (!fn) return;
-    const DWORD DWMWA_WINDOW_CORNER_PREFERENCE = 33;
-    const int DWMWCP_ROUND = 2;
-    int pref = DWMWCP_ROUND;
-    fn(h, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
+    if (fn) fn(h, attr, val, sz);
 }
 
-void applyDarkTitleBar(HWND h, bool dark) {
-    typedef HRESULT(WINAPI * Fn)(HWND, DWORD, LPCVOID, DWORD);
-    static HMODULE mod = LoadLibraryW(L"dwmapi.dll");
-    static Fn fn = mod ? (Fn)GetProcAddress(mod, "DwmSetWindowAttribute") : nullptr;
-    if (!fn) return;
+void applyWindowChrome(HWND h, bool dark) {
+    int roundPref = 2;  // DWMWCP_ROUND
+    setDwmAttr(h, 33, &roundPref, sizeof(roundPref));
     BOOL v = dark ? TRUE : FALSE;
-    fn(h, 20, &v, sizeof(v));
-    fn(h, 19, &v, sizeof(v));
+    setDwmAttr(h, 20, &v, sizeof(v));
+    setDwmAttr(h, 19, &v, sizeof(v));
 }
 
 void updateViewport(App& app) {
@@ -84,6 +69,7 @@ void updateViewport(App& app) {
     GetClientRect(app.hwnd, &rc);
     app.vw = (float)(rc.right - rc.left) * 96.f / app.dpi;
     app.vh = (float)(rc.bottom - rc.top) * 96.f / app.dpi;
+    clampOutlineWidth(app);
 }
 
 std::wstring fileNameOf(const std::wstring& path) {
@@ -91,40 +77,22 @@ std::wstring fileNameOf(const std::wstring& path) {
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
 
-void setTitle(App& app) {
-    // The caption is custom-drawn (tabs replace the title text); the window text
-    // only feeds the taskbar and Alt+Tab.
-    (void)app;
-    SetWindowTextW(app.hwnd, L"MdReader");
+float dipX(const App& app, int px) { return (float)px * 96.f / app.dpi; }
+float dipY(const App& app, int px) { return (float)px * 96.f / app.dpi; }
+
+bool hitRect(D2D1_RECT_F r, float x, float y) {
+    return r.right > r.left && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
-}  // namespace
-
-// ------------------------------------------------------------------ tabs
-
-void newTab(App& app, const std::wstring& path, const std::wstring& text) {
-    Tab t;
-    t.path = path;
-    t.name = path.empty() ? std::wstring() : fileNameOf(path);
-    if (app.hasTab()) finishPreviewEdit(app);
-    t.ed.setText(text);
-    parseText(text, t.doc);
-    buildToc(t.doc, t.toc);
-    app.tabs.push_back(std::move(t));
-    app.active = (int)app.tabs.size() - 1;
-    app.outlineScroll = 0.f;
-    layoutReset(app);
-    ensureLayoutForView(app);
-    if (app.findOpen) { findRefresh(app); findJump(app); }
-    setTitle(app);
-    InvalidateRect(app.hwnd, nullptr, FALSE);
+bool onOutlineSash(const App& app, float x, float y) {
+    return app.hasTab() && app.showOutline && hitRect(app.outlineSashRect(), x, y);
 }
-
-namespace {
 
 void checkExternalFile(App& app, int index) {
     Tab& tab = app.tabs[(size_t)index];
-    if (tab.path.empty() || (index == app.active && (app.composing || app.selecting || app.dragThumb))) return;
+    if (tab.path.empty() ||
+        (index == app.active && (app.composing || app.selecting || app.dragThumb || app.dragOutline)))
+        return;
     const auto disk = fileStamp(tab.path);
     if (!disk) return;
     const bool changed = *disk != tab.fileStamp;
@@ -175,141 +143,17 @@ bool openDocument(App& app, const std::wstring& pathIn, bool showError) {
     return true;
 }
 
-}  // namespace
-
-bool openPath(App& app, const std::wstring& path) { return openDocument(app, path, true); }
-
-void selectTab(App& app, int index) {
-    if (index < 0 || index >= (int)app.tabs.size()) return;
-    if (app.hasTab() && app.active != index) finishPreviewEdit(app);
-    app.active = index;
-    if (!app.tab().path.empty()) app.lastFile = app.tab().path;
-    checkExternalFile(app, index);
-    app.pendingSurrogate = 0;
-    if (!app.findOpen) app.matches.clear();
-    if (app.findOpen) { findRefresh(app); findJump(app); }
-    app.outlineScroll = 0.f;
-    ensureLayoutForView(app);
-    setTitle(app);
-    InvalidateRect(app.hwnd, nullptr, FALSE);
+bool confirmClose(App& app, int index) {
+    if (!app.tabs[(size_t)index].dirty) return true;
+    selectTab(app, index);
+    std::wstring name = app.tab().name.empty() ? L"无标题" : app.tab().name;
+    std::wstring msg = name + L" 尚未保存，要保存吗？";
+    int r = MessageBoxW(app.hwnd, msg.c_str(), L"MdReader", MB_YESNOCANCEL | MB_ICONWARNING);
+    if (r == IDYES) return saveTab(app);
+    return r == IDNO;
 }
 
-static bool confirmClose(App& app, int index) {
-    if (app.tabs[(size_t)index].dirty) {
-        selectTab(app, index);
-        std::wstring name = app.tab().name.empty() ? L"无标题" : app.tab().name;
-        std::wstring msg = name + L" 尚未保存，要保存吗？";
-        int r = MessageBoxW(app.hwnd, msg.c_str(), L"MdReader", MB_YESNOCANCEL | MB_ICONWARNING);
-        if (r == IDYES) return saveTab(app);
-        if (r != IDNO) return false;
-    }
-    return true;
-}
-
-void closeTab(App& app, int index) {
-    if (index < 0 || index >= (int)app.tabs.size() || !confirmClose(app, index)) return;
-    if (app.active == index) finishPreviewEdit(app);
-    rememberReadingPosition(app, app.tabs[(size_t)index]);
-    app.tabs.erase(app.tabs.begin() + index);
-    if (app.tabs.empty()) {
-        app.active = -1;
-    } else if (app.active >= (int)app.tabs.size()) {
-        app.active = (int)app.tabs.size() - 1;
-    } else if (app.active > index) {
-        app.active--;
-    }
-    if (app.hasTab() && !app.tab().path.empty()) app.lastFile = app.tab().path;
-    if (app.findOpen) { findRefresh(app); findJump(app); }
-    ensureLayoutForView(app);
-    setTitle(app);
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-void switchMode(App& app, Mode mode) {
-    if (!app.hasTab() || app.tab().mode == mode) return;
-    Tab& t = app.tab();
-    if (mode == Mode::Preview) {
-        t.mode = mode;
-        syncEditorToPreview(app);
-    } else {
-        finishPreviewEdit(app);
-        const int block = t.pendingBlock >= 0 ? t.pendingBlock : blockAtScroll(app);
-        if (!t.doc.blocks.empty())
-            t.ed.firstLine = std::max(0, t.doc.blocks[(size_t)block].firstLine);
-        if (t.ed.caret.line < t.ed.firstLine ||
-            t.ed.caret.line >= t.ed.firstLine + (int)(app.viewH() / srcLineHeight()))
-            t.ed.moveTo({t.ed.firstLine, 0}, false);
-        t.mode = mode;
-    }
-    if (app.findOpen) { findRefresh(app); findJump(app); }
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-void toggleMode(App& app) {
-    if (!app.hasTab()) return;
-    switchMode(app, app.tab().mode == Mode::Preview ? Mode::Source : Mode::Preview);
-}
-
-bool saveTab(App& app) {
-    if (!app.hasTab()) return true;
-    Tab& t = app.tab();
-    if (!t.dirty && !t.path.empty()) { checkExternalFile(app, app.active); return true; }
-    if (t.path.empty()) return saveTabAs(app);
-    const auto disk = fileStamp(t.path);
-    if (!disk) {
-        MessageBoxW(app.hwnd, L"无法确认文件当前状态，保存未完成。", L"MdReader", MB_ICONWARNING);
-        return false;
-    }
-    if (*disk != t.fileStamp) {
-        const int answer = MessageBoxW(app.hwnd,
-            L"磁盘上的文件已被其他程序修改或移走。\n\n是：用当前内容覆盖原路径\n否：另存为\n取消：继续编辑",
-            L"MdReader", MB_YESNOCANCEL | MB_DEFBUTTON3 | MB_ICONWARNING);
-        if (answer == IDNO) return saveTabAs(app);
-        if (answer != IDYES) return false;
-    }
-    if (!writeAllText(t.path, documentText(t), &*disk, &t.fileStamp)) {
-        MessageBoxW(app.hwnd, L"保存失败", L"MdReader", MB_ICONWARNING);
-        return false;
-    }
-    t.dirty = false;
-    t.diskChanged = false;
-    t.ed.modified = false;
-    setTitle(app);
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-    return true;
-}
-
-bool saveTabAs(App& app) {
-    if (!app.hasTab()) return false;
-    wchar_t buf[1024] = L"";
-    Tab& t = app.tab();
-    wcsncpy_s(buf, t.name.c_str(), _TRUNCATE);
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = app.hwnd;
-    ofn.lpstrFilter = L"Markdown\0*.md;*.markdown\0所有文件\0*.*\0";
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = 1024;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
-    ofn.lpstrDefExt = L"md";
-    if (!GetSaveFileNameW(&ofn)) return false;
-    if (!writeAllText(buf, documentText(t), nullptr, &t.fileStamp)) {
-        MessageBoxW(app.hwnd, L"保存失败", L"MdReader", MB_ICONWARNING);
-        return false;
-    }
-    t.path = buf;
-    t.name = fileNameOf(buf);
-    app.lastFile = t.path;
-    t.diskChanged = false;
-    t.dirty = t.ed.modified = false;
-    reflowAnchor(app);
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-    return true;
-}
-
-// ------------------------------------------------------------------ editor input
-
-static void prepareEditor(App& app) {
+void prepareEditor(App& app) {
     Tab& tab = app.tab();
     if (tab.mode == Mode::Preview && tab.editFirst < 0) {
         if (tab.ed.hasSelection()) return;
@@ -320,72 +164,20 @@ static void prepareEditor(App& app) {
     }
 }
 
-void edInsertText(App& app, const std::wstring& s) {
-    if (!app.hasTab()) return;
-    if (s.empty()) return;
-    prepareEditor(app);
-    Tab& tab = app.tab();
-    tab.ed.snapshot(GetTickCount64());
-    tab.ed.insert(s);
-    updatePreviewEditor(app, true);
-}
-
-void edSelectAll(App& app) {
-    if (!app.hasTab()) return;
-    prepareEditor(app);
-    Editor& ed = app.tab().ed;
-    ed.anchor = Pos{0, 0};
-    ed.caret = Pos{ed.lineCount() - 1, (int)ed.lines.back().size()};
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-void edCopy(App& app, bool cut) {
-    if (!app.hasTab()) return;
-    Editor& ed = app.tab().ed;
-    std::wstring sel = ed.selectedText();
-    if (sel.empty()) return;
-    bool copied = false;
-    if (OpenClipboard(app.hwnd)) {
-        EmptyClipboard();
-        size_t bytes = (sel.size() + 1) * sizeof(wchar_t);
-        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if (h) {
-            void* p = GlobalLock(h);
-            if (p) {
-                memcpy(p, sel.c_str(), bytes);
-                GlobalUnlock(h);
-                copied = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
-            }
-            if (!copied) GlobalFree(h);
-        }
-        CloseClipboard();
-    }
-    if (cut && copied) {
-        ed.snapshot(GetTickCount64());
-        ed.deleteSelection();
-        updatePreviewEditor(app, true);
-    }
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-namespace {
-
 bool isImageExt(const std::wstring& path) {
     size_t dot = path.find_last_of(L'.');
     if (dot == std::wstring::npos) return false;
     std::wstring ext = path.substr(dot);
     for (auto& c : ext) c = (wchar_t)towlower((wint_t)c);
-    static const wchar_t* kExts[] = {L".png", L".jpg", L".jpeg", L".gif", L".bmp", L".webp",
-                                     L".tif", L".tiff"};
+    static const wchar_t* kExts[] = {L".png", L".jpg", L".jpeg", L".gif", L".bmp", L".webp", L".tif", L".tiff"};
     for (const wchar_t* e : kExts)
         if (ext == e) return true;
     return false;
 }
 
-// attachment/ lives next to the document; both paths are returned.
 bool attachmentDir(App& app, std::wstring* dir, std::wstring* rel) {
     if (!app.hasTab() || app.tab().path.empty()) {
-        MessageBoxW(app.hwnd, L"\u5148\u628a\u6587\u6863\u4fdd\u5b58\u5230\u78c1\u76d8\uff0c\u56fe\u7247\u4f1a\u653e\u5230\u540c\u7ea7\u76ee\u5f55\u7684 attachment \u6587\u4ef6\u5939",
+        MessageBoxW(app.hwnd, L"先将文档保存到磁盘，图片会存到同级目录的 attachment 文件夹。",
                     L"MdReader", MB_ICONINFORMATION);
         return false;
     }
@@ -401,16 +193,22 @@ bool attachmentDir(App& app, std::wstring* dir, std::wstring* rel) {
 std::wstring uniqueAttachName(const std::wstring& dir, const std::wstring& wanted) {
     std::wstring stem = wanted, ext;
     size_t dot = wanted.find_last_of(L'.');
-    if (dot != std::wstring::npos) {
-        stem = wanted.substr(0, dot);
-        ext = wanted.substr(dot);
-    }
+    if (dot != std::wstring::npos) { stem = wanted.substr(0, dot); ext = wanted.substr(dot); }
     std::wstring candidate = wanted;
     for (int n = 1; n < 1000; ++n) {
         if (GetFileAttributesW((dir + candidate).c_str()) == INVALID_FILE_ATTRIBUTES) return candidate;
         candidate = stem + L"-" + std::to_wstring(n) + ext;
     }
     return wanted;
+}
+
+std::wstring timestampImageName() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t raw[64];
+    swprintf(raw, 64, L"image-%02d%02d%02d-%02d%02d%02d.png",
+             st.wYear % 100, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return raw;
 }
 
 void insertImageRef(App& app, const std::wstring& relLink) {
@@ -420,7 +218,6 @@ void insertImageRef(App& app, const std::wstring& relLink) {
     edInsertText(app, line + L'\n');
 }
 
-// Files copied in Explorer: keep the original bytes and link them.
 bool pasteImageFiles(App& app) {
     if (!OpenClipboard(app.hwnd)) return false;
     HANDLE h = GetClipboardData(CF_HDROP);
@@ -438,20 +235,16 @@ bool pasteImageFiles(App& app) {
 
     std::wstring dir, rel;
     if (!attachmentDir(app, &dir, &rel)) return true;
-
     for (const auto& f : files) {
         std::wstring name = uniqueAttachName(dir, fileNameOf(f));
-        if (!CopyFileW(f.c_str(), (dir + name).c_str(), TRUE)) continue;
-        insertImageRef(app, rel + name);
+        if (CopyFileW(f.c_str(), (dir + name).c_str(), TRUE)) insertImageRef(app, rel + name);
     }
     return true;
 }
 
-// "PNG" clipboard format: raw PNG bytes, written straight through.
 bool pastePngStream(App& app) {
     UINT fmt = RegisterClipboardFormatW(L"PNG");
-    if (!fmt || !IsClipboardFormatAvailable(fmt)) return false;
-    if (!OpenClipboard(app.hwnd)) return false;
+    if (!fmt || !IsClipboardFormatAvailable(fmt) || !OpenClipboard(app.hwnd)) return false;
     HANDLE h = GetClipboardData(fmt);
     std::vector<BYTE> bytes;
     if (h) {
@@ -466,13 +259,7 @@ bool pastePngStream(App& app) {
 
     std::wstring dir, rel;
     if (!attachmentDir(app, &dir, &rel)) return true;
-
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    wchar_t raw[128];
-    swprintf(raw, 128, L"image-%02d%02d%02d-%02d%02d%02d.png", st.wYear % 100, st.wMonth, st.wDay,
-             st.wHour, st.wMinute, st.wSecond);
-    std::wstring name = uniqueAttachName(dir, raw);
+    std::wstring name = uniqueAttachName(dir, timestampImageName());
     std::ofstream f((dir + name).c_str(), std::ios::binary | std::ios::trunc);
     if (!f) return true;
     f.write((const char*)bytes.data(), (std::streamsize)bytes.size());
@@ -481,214 +268,13 @@ bool pastePngStream(App& app) {
     return true;
 }
 
-// Raw bitmap on the clipboard: encode to PNG through WIC.
 bool pasteDib(App& app) {
     std::wstring dir, rel;
     if (!attachmentDir(app, &dir, &rel)) return true;
-
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    wchar_t raw[128];
-    for (int n = 0; n < 100; ++n) {
-        if (n == 0)
-            swprintf(raw, 128, L"image-%02d%02d%02d-%02d%02d%02d.png", st.wYear % 100, st.wMonth,
-                     st.wDay, st.wHour, st.wMinute, st.wSecond);
-        else
-            swprintf(raw, 128, L"image-%02d%02d%02d-%02d%02d%02d-%d.png", st.wYear % 100, st.wMonth,
-                     st.wDay, st.wHour, st.wMinute, st.wSecond, n);
-        std::wstring name = uniqueAttachName(dir, raw);
-        if (!saveClipboardImage(app.hwnd, dir + name)) return true;
-        insertImageRef(app, rel + name);
-        return true;
-    }
+    std::wstring name = uniqueAttachName(dir, timestampImageName());
+    if (saveClipboardImage(app.hwnd, dir + name)) insertImageRef(app, rel + name);
     return true;
 }
-
-}  // namespace
-
-void edPaste(App& app) {
-    if (!app.hasTab()) return;
-
-    bool hasText = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
-    bool hasFiles = IsClipboardFormatAvailable(CF_HDROP) != 0;
-    bool hasDib = IsClipboardFormatAvailable(CF_DIB) != 0;
-    UINT pngFmt = RegisterClipboardFormatW(L"PNG");
-    bool hasPng = pngFmt && IsClipboardFormatAvailable(pngFmt);
-
-    if (hasFiles && pasteImageFiles(app)) return;
-    if (hasText) {
-        if (!OpenClipboard(app.hwnd)) return;
-        HANDLE h = GetClipboardData(CF_UNICODETEXT);
-        if (h) {
-            const wchar_t* p = (const wchar_t*)GlobalLock(h);
-            if (p) {
-                std::wstring s = p;
-                GlobalUnlock(h);
-                CloseClipboard();
-                edInsertText(app, s);
-                return;
-            }
-        }
-        CloseClipboard();
-        return;
-    }
-    if (hasPng && pastePngStream(app)) return;
-    if (hasDib && pasteDib(app)) return;
-}
-
-void edUndo(App& app) {
-    if (!app.hasTab()) return;
-    Tab& tab = app.tab();
-    if (!tab.ed.undoStep()) return;
-    if (tab.mode == Mode::Preview) tab.editFirst = tab.editLast = -1;
-    updatePreviewEditor(app, true);
-}
-
-void edRedo(App& app) {
-    if (!app.hasTab()) return;
-    Tab& tab = app.tab();
-    if (!tab.ed.redoStep()) return;
-    if (tab.mode == Mode::Preview) tab.editFirst = tab.editLast = -1;
-    updatePreviewEditor(app, true);
-}
-
-void edMouseDown(App& app, float x, float y, bool extend) {
-    if (!app.hasTab()) return;
-    if (app.tab().mode == Mode::Preview) {
-        if (!previewMouseDown(app, x, y, extend)) return;
-    } else {
-        if (x < srcGutterW(app)) return;
-        Pos p;
-        srcHitTestPoint(app, x, y, &p);
-        app.tab().ed.moveTo(p, extend);
-    }
-    app.selecting = true;
-    SetCapture(app.hwnd);
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-void edMouseDrag(App& app, float x, float y) {
-    if (!app.hasTab()) return;
-    Pos p;
-    if (app.tab().mode == Mode::Preview) {
-        if (!previewHitEditor(app, x, y, p)) return;
-    } else {
-        srcHitTestPoint(app, x, y, &p);
-    }
-    app.tab().ed.moveTo(p, true);
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-void edKey(App& app, WPARAM vk, bool ctrl, bool shift) {
-    if (!app.hasTab()) return;
-    Tab& t = app.tab();
-    Editor& ed = t.ed;
-    bool changed = false;
-
-    switch (vk) {
-    case VK_LEFT:
-        if (ctrl) {
-            int col = ed.caret.col;
-            const std::wstring& l = ed.line(ed.caret.line);
-            while (col > 0 && iswspace(l[(size_t)col - 1])) --col;
-            while (col > 0 && !iswspace(l[(size_t)col - 1])) --col;
-            ed.moveTo({ed.caret.line, col}, shift);
-        } else {
-            ed.moveBy(0, -1, shift);
-        }
-        break;
-    case VK_RIGHT: {
-        if (ctrl) {
-            int col = ed.caret.col;
-            const std::wstring& l = ed.line(ed.caret.line);
-            while (col < (int)l.size() && !iswspace(l[(size_t)col])) ++col;
-            while (col < (int)l.size() && iswspace(l[(size_t)col])) ++col;
-            ed.moveTo({ed.caret.line, col}, shift);
-        } else {
-            ed.moveBy(0, 1, shift);
-        }
-        break;
-    }
-    case VK_UP: ed.moveBy(-1, 0, shift); break;
-    case VK_DOWN: ed.moveBy(1, 0, shift); break;
-    case VK_HOME:
-    case VK_END:
-        if (ctrl) ed.moveDocEdge(vk == VK_END, shift);
-        else ed.moveLineEdge(vk == VK_END, shift);
-        break;
-    case VK_PRIOR: {
-        int step = (int)std::floor(app.viewH() / srcLineHeight()) - 1;
-        ed.moveBy(-step, 0, shift);
-        break;
-    }
-    case VK_NEXT: {
-        int step = (int)std::floor(app.viewH() / srcLineHeight()) - 1;
-        ed.moveBy(step, 0, shift);
-        break;
-    }
-    case VK_BACK:
-        if (!ed.hasSelection() && ed.caret == Pos{}) break;
-        if (ctrl && !ed.hasSelection() && ed.caret.col > 0) {
-            Pos a = ed.caret;
-            int col = a.col;
-            const std::wstring& l = ed.line(a.line);
-            while (col > 0 && iswspace(l[(size_t)col - 1])) --col;
-            while (col > 0 && !iswspace(l[(size_t)col - 1])) --col;
-            ed.anchor = Pos{a.line, col};
-            ed.caret = a;
-            ed.snapshot(GetTickCount64());
-            ed.deleteSelection();
-        } else {
-            ed.backspace();
-        }
-        changed = true;
-        break;
-    case VK_DELETE:
-        if (!ed.hasSelection() && ed.caret.line == ed.lineCount() - 1 &&
-            ed.caret.col == (int)ed.lines.back().size()) break;
-        ed.deleteForward();
-        changed = true;
-        break;
-    case VK_RETURN:
-        ed.insertNewline(true, true);
-        changed = true;
-        break;
-    case VK_TAB:
-        ed.snapshot(GetTickCount64());
-        ed.insert(L"    ");
-        changed = true;
-        break;
-    default:
-        break;
-    }
-
-    updatePreviewEditor(app, changed);
-}
-
-void applyFormat(App& app, int action) {
-    if (!app.hasTab()) return;
-    prepareEditor(app);
-    Editor& ed = app.tab().ed;
-    switch ((ChromeAction)action) {
-    case ChromeAction::Bold: ed.wrapSelection(L"**", L"**"); break;
-    case ChromeAction::Italic: ed.wrapSelection(L"*", L"*"); break;
-    case ChromeAction::Strike: ed.wrapSelection(L"~~", L"~~"); break;
-    case ChromeAction::Code: ed.wrapSelection(L"`", L"`"); break;
-    case ChromeAction::H1: ed.prefixLines(L"# "); break;
-    case ChromeAction::H2: ed.prefixLines(L"## "); break;
-    case ChromeAction::H3: ed.prefixLines(L"### "); break;
-    case ChromeAction::List: ed.prefixLines(L"- "); break;
-    case ChromeAction::Quote: ed.prefixLines(L"> "); break;
-    case ChromeAction::Link: ed.wrapSelection(L"[", L"](https://)"); break;
-    case ChromeAction::Image: ed.wrapSelection(L"![", L"](image.png)"); break;
-    default: return;
-    }
-    updatePreviewEditor(app, true);
-}
-
-// ------------------------------------------------------------------ find
-
-namespace {
 
 std::wstring lowerCopy(const std::wstring& s) {
     std::wstring r = s;
@@ -696,261 +282,21 @@ std::wstring lowerCopy(const std::wstring& s) {
     return r;
 }
 
-void collectMatches(App& app, const std::wstring& text, const std::wstring& needle, int block,
-                    int cell = -1) {
+void collectMatches(App& app, const std::wstring& text, const std::wstring& needle, int block, int cell = -1) {
     std::wstring folded = lowerCopy(text);
     for (size_t pos = folded.find(needle); pos != std::wstring::npos;
          pos = folded.find(needle, pos + needle.size()))
         app.matches.push_back({pos, block, cell});
 }
 
-}  // namespace
-
-void findRefresh(App& app) {
-    app.matches.clear();
-    if (app.hasTab() && !app.findQuery.empty()) {
-        const Tab& tab = app.tab();
-        const std::wstring needle = lowerCopy(app.findQuery);
-        if (tab.mode == Mode::Source) {
-            collectMatches(app, tab.ed.text(), needle, -1);
-        } else {
-            for (int i = 0; i < (int)tab.doc.blocks.size(); ++i) {
-                const Block& block = tab.doc.blocks[(size_t)i];
-                if (block.kind == BKind::Table) {
-                    int cols = 0;
-                    for (const auto& row : block.cells) cols = std::max(cols, (int)row.size());
-                    int rowIndex = 0;
-                    for (const auto& row : block.cells) {
-                        for (int col = 0; col < (int)row.size(); ++col) {
-                            std::wstring text;
-                            for (const auto& run : row[(size_t)col]) text += run.text;
-                            collectMatches(app, text, needle, i, rowIndex * cols + col);
-                        }
-                        ++rowIndex;
-                    }
-                } else {
-                    std::wstring text = block.code;
-                    for (const auto& run : block.runs) text += run.text;
-                    collectMatches(app, text, needle, i);
-                }
-            }
-        }
-    }
-    app.findCount = (int)app.matches.size();
-    app.findIndex = app.matches.empty() ? -1 : 0;
+void regWriteStr(const wchar_t* subkey, const wchar_t* name, const std::wstring& value) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return;
+    RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)value.c_str(),
+                   (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
 }
-
-void findOpenBar(App& app) {
-    if (app.hasTab()) finishPreviewEdit(app);
-    app.findOpen = true;
-    if (app.hasTab() && app.tab().mode == Mode::Source) {
-        const auto selected = app.tab().ed.selectedText();
-        if (!selected.empty() && selected.find(L'\n') == std::wstring::npos)
-            app.findQuery = selected;
-    }
-    findRefresh(app);
-    findJump(app);
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-void findClose(App& app) {
-    app.findOpen = false;
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-void findType(App& app, wchar_t ch) {
-    app.findQuery += ch;
-    findRefresh(app);
-    findJump(app);
-}
-
-void findBackspace(App& app) {
-    if (app.findQuery.empty()) return;
-    if (IS_LOW_SURROGATE(app.findQuery.back()) && app.findQuery.size() > 1 &&
-        IS_HIGH_SURROGATE(app.findQuery[app.findQuery.size() - 2]))
-        app.findQuery.pop_back();
-    app.findQuery.pop_back();
-    findRefresh(app);
-    findJump(app);
-}
-
-void findJump(App& app) {
-    if (!app.hasTab() || app.findIndex < 0 || app.findIndex >= app.findCount) return;
-    Tab& tab = app.tab();
-    const auto& match = app.matches[(size_t)app.findIndex];
-    if (tab.mode == Mode::Source) {
-        const Pos start = tab.ed.indexToPos(match.offset);
-        tab.ed.moveTo(start, false);
-        tab.ed.moveTo(tab.ed.indexToPos(match.offset + app.findQuery.size()), true);
-        tab.ed.firstLine = std::max(0, start.line - 3);
-        edEnsureCaretVisible(app);
-    } else {
-        scrollToBlock(app, match.block);
-    }
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-void findNext(App& app, int dir) {
-    if (!app.hasTab() || app.findQuery.empty()) return;
-    if (!app.findOpen) {
-        finishPreviewEdit(app);
-        if (app.matches.empty()) findRefresh(app);
-        app.findOpen = true;
-    }
-    if (app.findCount <= 0) return;
-    app.findIndex = (app.findIndex + dir + app.findCount) % app.findCount;
-    findJump(app);
-}
-
-// ------------------------------------------------------------------ settings
-
-void loadState(App& app) {
-    std::ifstream f(statePath().c_str());
-    if (!f) return;
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("win=", 0) == 0) {
-            int l, t, w, h;
-            if (sscanf_s(line.c_str() + 4, "%d,%d,%d,%d", &l, &t, &w, &h) == 4 && w > 200 && h > 200)
-                SetWindowPos(app.hwnd, nullptr, l, t, w, h, SWP_NOZORDER);
-        } else if (line.rfind("outline=", 0) == 0) {
-            app.showOutline = line[8] == '1';
-        } else if (line.rfind("last=", 0) == 0) {
-            std::istringstream record(line.substr(5));
-            std::string path;
-            if (record >> std::quoted(path)) app.lastFile = widen(path.data(), path.size());
-        } else if (line.rfind("read=", 0) == 0 && app.readingPositions.size() < 100) {
-            std::istringstream record(line.substr(5));
-            std::string path;
-            int row;
-            float offset;
-            if (record >> row >> offset >> std::quoted(path) &&
-                row >= 0 && std::isfinite(offset) && !path.empty())
-                app.readingPositions.push_back({widen(path.data(), path.size()), row, offset});
-        }
-    }
-    if (app.lastFile.empty() && !app.readingPositions.empty()) app.lastFile = app.readingPositions.back().path;
-}
-
-void saveState(App& app) {
-    RECT rc = {};
-    GetWindowRect(app.hwnd, &rc);
-    std::wostringstream f;
-    f << "win=" << rc.left << "," << rc.top << "," << (rc.right - rc.left) << ","
-      << (rc.bottom - rc.top) << "\n";
-    f << "outline=" << (app.showOutline ? 1 : 0) << "\n";
-    f << "last=" << std::quoted(app.lastFile) << '\n';
-    for (const auto& pos : app.readingPositions)
-        f << "read=" << pos.line << ' ' << pos.offset << ' ' << std::quoted(pos.path) << '\n';
-    const std::wstring path = statePath();
-    if (!path.empty()) writeAllText(path, f.str());
-}
-
-// ------------------------------------------------------------------ shell
-
-void registerShell(bool install) {
-    const wchar_t* kProgId = L"MdReader.md";
-    std::wstring exe = exePath();
-    std::wstring quoted = L"\"" + exe + L"\" \"%1\"";
-    if (install) {
-        // Drop keys written by the previous product name.
-        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\MDReader.md");
-        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\mdreader.exe");
-
-        HKEY k;
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\MdReader.md", 0, nullptr, 0,
-                            KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
-            const wchar_t* desc = L"Markdown Document";
-            RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE*)desc,
-                           (DWORD)((wcslen(desc) + 1) * sizeof(wchar_t)));
-            RegCloseKey(k);
-        }
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\MdReader.md\\DefaultIcon", 0,
-                            nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
-            std::wstring icon = exe + L",0";
-            RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE*)icon.c_str(),
-                           (DWORD)((icon.size() + 1) * sizeof(wchar_t)));
-            RegCloseKey(k);
-        }
-        if (RegCreateKeyExW(HKEY_CURRENT_USER,
-                            L"Software\\Classes\\MdReader.md\\shell\\open\\command", 0, nullptr, 0,
-                            KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
-            RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE*)quoted.c_str(),
-                           (DWORD)((quoted.size() + 1) * sizeof(wchar_t)));
-            RegCloseKey(k);
-        }
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.md\\OpenWithProgids", 0, nullptr,
-                            0, KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
-            RegSetValueExW(k, kProgId, 0, REG_NONE, nullptr, 0);
-            RegCloseKey(k);
-        }
-        if (RegCreateKeyExW(HKEY_CURRENT_USER,
-                            L"Software\\Classes\\Applications\\MdReader.exe\\shell\\open\\command", 0,
-                            nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
-            RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE*)quoted.c_str(),
-                           (DWORD)((quoted.size() + 1) * sizeof(wchar_t)));
-            RegCloseKey(k);
-        }
-        // Name shown in "Open with" and in Settings > Default apps.
-        if (RegCreateKeyExW(HKEY_CURRENT_USER,
-                            L"Software\\Classes\\Applications\\MdReader.exe\\Application", 0,
-                            nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
-            const wchar_t* friendly = L"MdReader";
-            RegSetValueExW(k, L"FriendlyAppName", 0, REG_SZ, (const BYTE*)friendly,
-                           (DWORD)((wcslen(friendly) + 1) * sizeof(wchar_t)));
-            const wchar_t* appName = L"MdReader.exe";
-            RegSetValueExW(k, L"ApplicationName", 0, REG_SZ, (const BYTE*)appName,
-                           (DWORD)((wcslen(appName) + 1) * sizeof(wchar_t)));
-            RegCloseKey(k);
-        }
-        // Also list it in the classic "Open with" menu for .md.
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.md\\OpenWithList", 0,
-                            nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
-            const wchar_t* exeName = L"MdReader.exe";
-            RegSetValueExW(k, L"a", 0, REG_SZ, (const BYTE*)exeName,
-                           (DWORD)((wcslen(exeName) + 1) * sizeof(wchar_t)));
-            RegCloseKey(k);
-        }
-    } else {
-        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\MdReader.md");
-        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\MdReader.exe");
-        HKEY k;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.md\\OpenWithProgids", 0,
-                          KEY_WRITE, &k) == ERROR_SUCCESS) {
-            RegDeleteValueW(k, kProgId);
-            RegCloseKey(k);
-        }
-    }
-}
-
-void openHelp(App& app) {
-    std::wstring msg =
-        L"快捷键\n\n"
-        L"Ctrl+N  新建标签页\nCtrl+O  打开文件\nCtrl+S  保存\nCtrl+W  关闭标签页\n"
-        L"Ctrl+Tab 下一个标签页\nCtrl+E  源码/预览切换\nCtrl+J  大纲\nCtrl+F  查找\n"
-        L"Ctrl+B  加粗\nCtrl+I  斜体\nCtrl+K  链接\nCtrl+Z / Ctrl+Y  撤销/重做\n"
-        L"Ctrl+A  全选\n\n"
-        L"预览模式：滚轮、PageUp/PageDown、Home/End、空格\n"
-        L"源码模式：方向键、Home/End、Ctrl+左右（按词移动）\n\n"
-        L"启动参数：--dark / --light 强制主题，--register / --unregister 文件关联\n";
-    MessageBoxW(app.hwnd, msg.c_str(), L"MdReader", MB_OK);
-}
-
-
-void toggleTheme(App& app) {
-    app.themeDark = !app.themeDark;
-    app.forceTheme = app.themeDark ? 1 : 2;
-    applyTheme(app);
-    applyDarkTitleBar(app.hwnd, app.themeDark);
-    InvalidateRect(app.hwnd, nullptr, FALSE);
-}
-
-// ------------------------------------------------------------------ window
-
-namespace {
-
-float dipX(App& app, int px) { return (float)px * 96.f / app.dpi; }
-float dipY(App& app, int px) { return (float)px * 96.f / app.dpi; }
 
 void positionIme(App& app) {
     if (!app.hasTab()) return;
@@ -958,22 +304,28 @@ void positionIme(App& app) {
     if (!imc) return;
     COMPOSITIONFORM cf = {};
     cf.dwStyle = CFS_POINT;
-    float x = 0.f, y = app.contentTop(), height = srcLineHeight();
+    float x = app.contentLeft(), y = app.contentTop(), height = srcLineHeight();
     if (app.findOpen) {
-        const auto bar = findBarRect(app);
-        x = bar.left;
-        y = bar.top;
-        height = bar.bottom - bar.top;
+        const auto in = findInputRect(app);
+        x = in.left;
+        y = in.top;
+        height = in.bottom - in.top;
     } else if (app.tab().mode == Mode::Source) {
-        x = srcCaretX(app);
-        y = srcCaretY(app);
+        srcCaretPoint(app, x, y, height);
     } else {
         previewCaretPoint(app, x, y, height);
     }
-    cf.ptCurrentPos.x = (LONG)(x * app.dpi / 96.f);
-    cf.ptCurrentPos.y = (LONG)((y + height) * app.dpi / 96.f);
+    cf.ptCurrentPos = {(LONG)(x * app.dpi / 96.f), (LONG)((y + height) * app.dpi / 96.f)};
     ImmSetCompositionWindow(imc, &cf);
     ImmReleaseContext(app.hwnd, imc);
+}
+
+void toggleTheme(App& app) {
+    app.themeDark = !app.themeDark;
+    app.forceTheme = app.themeDark ? 1 : 2;
+    applyTheme(app);
+    applyWindowChrome(app.hwnd, app.themeDark);
+    InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
 void handleChrome(App& app, ChromeAction a, int index) {
@@ -992,10 +344,10 @@ void handleChrome(App& app, ChromeAction a, int index) {
                         (UINT_PTR)i + 1, label.c_str());
         }
         const auto bounds = tabOverflowRect(app);
-        POINT point = {(LONG)(bounds.left * app.dpi / 96.f), (LONG)(bounds.bottom * app.dpi / 96.f)};
-        ClientToScreen(app.hwnd, &point);
+        POINT pt = {(LONG)(bounds.left * app.dpi / 96.f), (LONG)(bounds.bottom * app.dpi / 96.f)};
+        ClientToScreen(app.hwnd, &pt);
         const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                             point.x, point.y, 0, app.hwnd, nullptr);
+                                             pt.x, pt.y, 0, app.hwnd, nullptr);
         DestroyMenu(menu);
         if (selected) selectTab(app, (int)selected - 1);
         break;
@@ -1004,7 +356,8 @@ void handleChrome(App& app, ChromeAction a, int index) {
     case ChromeAction::SelectTab: selectTab(app, index); break;
     case ChromeAction::Outline: toggleOutline(app); break;
     case ChromeAction::ToggleMode: toggleMode(app); break;
-    case ChromeAction::Find: findOpenBar(app); break;
+    case ChromeAction::ToggleToolbar: toggleToolbar(app); break;
+    case ChromeAction::ToggleTheme: toggleTheme(app); break;
     case ChromeAction::FindNext: findNext(app, 1); break;
     case ChromeAction::FindPrev: findNext(app, -1); break;
     case ChromeAction::CloseFind: findClose(app); break;
@@ -1013,29 +366,25 @@ void handleChrome(App& app, ChromeAction a, int index) {
         OPENFILENAMEW ofn = {};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = app.hwnd;
-        ofn.lpstrFilter = L"Markdown\0*.md;*.markdown;*.mdown;*.mkd\0\u6240\u6709\u6587\u4ef6\0*.*\0";
+        ofn.lpstrFilter = L"Markdown\0*.md;*.markdown;*.mdown;*.mkd\0所有文件\0*.*\0";
         ofn.lpstrFile = buf;
         ofn.nMaxFile = 1024;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if (GetOpenFileNameW(&ofn)) openPath(app, buf);
         break;
     }
-    case ChromeAction::ToggleTheme: toggleTheme(app); break;
-    case ChromeAction::Save: saveTab(app); break;
-    case ChromeAction::Undo: edUndo(app); break;
-    case ChromeAction::Redo: edRedo(app); break;
-    default: applyFormat(app, (int)a); break;
+    default:
+        applyFormat(app, (int)a);
+        break;
     }
 }
 
-void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift, bool alt) {
-    (void)alt;
+void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift) {
     if (app.findOpen) {
         if (ctrl && vk == 'S') { saveTab(app); return; }
         if (vk == VK_ESCAPE) { findClose(app); return; }
-        if (vk == VK_RETURN) { findNext(app, shift ? -1 : 1); return; }
+        if (vk == VK_RETURN || vk == VK_F3) { findNext(app, shift ? -1 : 1); return; }
         if (vk == VK_BACK) { findBackspace(app); return; }
-        if (vk == VK_F3) { findNext(app, shift ? -1 : 1); return; }
         return;
     }
 
@@ -1080,55 +429,564 @@ void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift, bool alt) {
 
     if (!app.hasTab()) return;
     switch (vk) {
-    case VK_NEXT: scrollTo(app, app.tab().scrollY + app.viewH() * 0.92f); break;
+    case VK_NEXT:
+    case VK_SPACE: scrollTo(app, app.tab().scrollY + app.viewH() * 0.92f); break;
     case VK_PRIOR: scrollTo(app, app.tab().scrollY - app.viewH() * 0.92f); break;
     case VK_HOME: scrollTo(app, 0.f); break;
     case VK_END: scrollTo(app, app.tab().lay.contentH); break;
     case VK_DOWN: scrollTo(app, app.tab().scrollY + 48.f); break;
     case VK_UP: scrollTo(app, app.tab().scrollY - 48.f); break;
-    case VK_SPACE: scrollTo(app, app.tab().scrollY + app.viewH() * 0.92f); break;
     default: break;
     }
 }
 
 }  // namespace
 
-static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    App* app = (App*)GetWindowLongPtrW(h, GWLP_USERDATA);
+void updateCharCount(Tab& tab) {
+    int count = 0;
+    for (const auto& l : tab.ed.lines) {
+        for (wchar_t c : l)
+            if (!iswspace(c)) ++count;
+    }
+    tab.charCount = count;
+}
 
-    switch (msg) {
-    case WM_NCCREATE: {
-        auto* cs = (CREATESTRUCTW*)lp;
-        app = (App*)cs->lpCreateParams;
-        app->hwnd = h;
-        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)app);
+void newTab(App& app, const std::wstring& path, const std::wstring& text) {
+    Tab t;
+    t.path = path;
+    t.name = path.empty() ? std::wstring() : fileNameOf(path);
+    if (app.hasTab()) finishPreviewEdit(app);
+    t.ed.setText(text);
+    updateCharCount(t);
+    parseText(text, t.doc);
+    buildToc(t.doc, t.toc);
+    app.tabs.push_back(std::move(t));
+    app.active = (int)app.tabs.size() - 1;
+    app.outlineScroll = 0.f;
+    layoutReset(app);
+    ensureLayoutForView(app);
+    if (app.findOpen) { findRefresh(app); findJump(app); }
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+bool openPath(App& app, const std::wstring& path) { return openDocument(app, path, true); }
+
+void selectTab(App& app, int index) {
+    if (index < 0 || index >= (int)app.tabs.size()) return;
+    if (app.hasTab() && app.active != index) finishPreviewEdit(app);
+    app.active = index;
+    if (!app.tab().path.empty()) app.lastFile = app.tab().path;
+    checkExternalFile(app, index);
+    app.pendingSurrogate = 0;
+    if (!app.findOpen) app.matches.clear();
+    else { findRefresh(app); findJump(app); }
+    app.outlineScroll = 0.f;
+    ensureLayoutForView(app);
+    if (app.tab().mode == Mode::Source) srcSyncLayout(app);
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void closeTab(App& app, int index) {
+    if (index < 0 || index >= (int)app.tabs.size() || !confirmClose(app, index)) return;
+    if (app.active == index) finishPreviewEdit(app);
+    rememberReadingPosition(app, app.tabs[(size_t)index]);
+    app.tabs.erase(app.tabs.begin() + index);
+    if (app.tabs.empty()) app.active = -1;
+    else if (app.active >= (int)app.tabs.size()) app.active = (int)app.tabs.size() - 1;
+    else if (app.active > index) app.active--;
+    if (app.hasTab() && !app.tab().path.empty()) app.lastFile = app.tab().path;
+    if (app.findOpen) { findRefresh(app); findJump(app); }
+    ensureLayoutForView(app);
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void switchMode(App& app, Mode mode) {
+    if (!app.hasTab() || app.tab().mode == mode) return;
+    Tab& t = app.tab();
+    if (mode == Mode::Preview) {
+        t.mode = mode;
+        syncEditorToPreview(app);
+    } else {
+        finishPreviewEdit(app);
+        const int block = t.pendingBlock >= 0 ? t.pendingBlock : blockAtScroll(app);
+        int targetLine = !t.doc.blocks.empty() ? std::max(0, t.doc.blocks[(size_t)block].firstLine) : 0;
+        t.mode = mode;
+        srcScrollToLine(app, targetLine);
+        t.ed.moveTo({targetLine, 0}, false);
+    }
+    if (app.findOpen) { findRefresh(app); findJump(app); }
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void toggleMode(App& app) {
+    if (!app.hasTab()) return;
+    switchMode(app, app.tab().mode == Mode::Preview ? Mode::Source : Mode::Preview);
+}
+
+bool saveTab(App& app) {
+    if (!app.hasTab()) return true;
+    Tab& t = app.tab();
+    if (!t.dirty && !t.path.empty()) { checkExternalFile(app, app.active); return true; }
+    if (t.path.empty()) return saveTabAs(app);
+    const auto disk = fileStamp(t.path);
+    if (!disk) {
+        MessageBoxW(app.hwnd, L"无法确认文件当前状态，保存未完成。", L"MdReader", MB_ICONWARNING);
+        return false;
+    }
+    if (*disk != t.fileStamp) {
+        const int answer = MessageBoxW(app.hwnd,
+            L"磁盘上的文件已被其他程序修改或移走。\n\n是：用当前内容覆盖原路径\n否：另存为\n取消：继续编辑",
+            L"MdReader", MB_YESNOCANCEL | MB_DEFBUTTON3 | MB_ICONWARNING);
+        if (answer == IDNO) return saveTabAs(app);
+        if (answer != IDYES) return false;
+    }
+    if (!writeAllText(t.path, documentText(t), &*disk, &t.fileStamp)) {
+        MessageBoxW(app.hwnd, L"保存失败", L"MdReader", MB_ICONWARNING);
+        return false;
+    }
+    t.dirty = t.diskChanged = t.ed.modified = false;
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+    return true;
+}
+
+bool saveTabAs(App& app) {
+    if (!app.hasTab()) return false;
+    wchar_t buf[1024] = L"";
+    Tab& t = app.tab();
+    wcsncpy_s(buf, t.name.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = app.hwnd;
+    ofn.lpstrFilter = L"Markdown\0*.md;*.markdown\0所有文件\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = 1024;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+    ofn.lpstrDefExt = L"md";
+    if (!GetSaveFileNameW(&ofn)) return false;
+    if (!writeAllText(buf, documentText(t), nullptr, &t.fileStamp)) {
+        MessageBoxW(app.hwnd, L"保存失败", L"MdReader", MB_ICONWARNING);
+        return false;
+    }
+    t.path = buf;
+    t.name = fileNameOf(buf);
+    app.lastFile = t.path;
+    t.dirty = t.diskChanged = t.ed.modified = false;
+    if (t.mode == Mode::Preview) reflowAnchor(app);
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+    return true;
+}
+
+void edInsertText(App& app, const std::wstring& s) {
+    if (!app.hasTab() || s.empty()) return;
+    prepareEditor(app);
+    Tab& tab = app.tab();
+    tab.ed.snapshot(GetTickCount64());
+    tab.ed.insert(s);
+    updatePreviewEditor(app, true);
+}
+
+void edSelectAll(App& app) {
+    if (!app.hasTab()) return;
+    prepareEditor(app);
+    Editor& ed = app.tab().ed;
+    ed.anchor = {0, 0};
+    ed.caret = {ed.lineCount() - 1, (int)ed.lines.back().size()};
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void edCopy(App& app, bool cut) {
+    if (!app.hasTab()) return;
+    Editor& ed = app.tab().ed;
+    std::wstring sel = ed.selectedText();
+    if (sel.empty()) return;
+    bool copied = false;
+    if (OpenClipboard(app.hwnd)) {
+        EmptyClipboard();
+        size_t bytes = (sel.size() + 1) * sizeof(wchar_t);
+        if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+            if (void* p = GlobalLock(h)) {
+                memcpy(p, sel.c_str(), bytes);
+                GlobalUnlock(h);
+                copied = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
+            }
+            if (!copied) GlobalFree(h);
+        }
+        CloseClipboard();
+    }
+    if (cut && copied) {
+        ed.snapshot(GetTickCount64());
+        ed.deleteSelection();
+        updatePreviewEditor(app, true);
+    }
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void edPaste(App& app) {
+    if (!app.hasTab()) return;
+    if (IsClipboardFormatAvailable(CF_HDROP) && pasteImageFiles(app)) return;
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        if (!OpenClipboard(app.hwnd)) return;
+        std::wstring s;
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+            if (const wchar_t* p = (const wchar_t*)GlobalLock(h)) { s = p; GlobalUnlock(h); }
+        }
+        CloseClipboard();
+        if (!s.empty()) edInsertText(app, s);
+        return;
+    }
+    if (pastePngStream(app)) return;
+    if (IsClipboardFormatAvailable(CF_DIB)) pasteDib(app);
+}
+
+void edUndo(App& app) {
+    if (!app.hasTab() || !app.tab().ed.undoStep()) return;
+    if (app.tab().mode == Mode::Preview) app.tab().editFirst = app.tab().editLast = -1;
+    updatePreviewEditor(app, true);
+}
+
+void edRedo(App& app) {
+    if (!app.hasTab() || !app.tab().ed.redoStep()) return;
+    if (app.tab().mode == Mode::Preview) app.tab().editFirst = app.tab().editLast = -1;
+    updatePreviewEditor(app, true);
+}
+
+void edMouseDown(App& app, float x, float y, bool extend) {
+    if (!app.hasTab()) return;
+    if (app.tab().mode == Mode::Preview) {
+        if (!previewMouseDown(app, x, y, extend)) return;
+    } else {
+        if (x < app.mainCardRect().left + srcGutterW(app)) return;
+        Pos p;
+        srcHitTestPoint(app, x, y, &p);
+        app.tab().ed.moveTo(p, extend);
+    }
+    app.selecting = true;
+    SetCapture(app.hwnd);
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void edMouseDrag(App& app, float x, float y) {
+    if (!app.hasTab()) return;
+    Pos p;
+    if (app.tab().mode == Mode::Preview) {
+        if (!previewHitEditor(app, x, y, p)) return;
+    } else {
+        srcHitTestPoint(app, x, y, &p);
+    }
+    app.tab().ed.moveTo(p, true);
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void edKey(App& app, WPARAM vk, bool ctrl, bool shift) {
+    if (!app.hasTab()) return;
+    Tab& t = app.tab();
+    Editor& ed = t.ed;
+    bool changed = false;
+
+    auto moveVert = [&](int rows) {
+        if (t.mode == Mode::Source) {
+            srcMoveVertical(app, rows, shift);
+        } else if (!previewMoveVertical(app, rows, shift)) {
+            ed.moveBy(rows > 0 ? 1 : -1, 0, shift);
+        }
+    };
+
+    switch (vk) {
+    case VK_LEFT:
+        if (ctrl) {
+            int col = ed.caret.col;
+            const std::wstring& l = ed.line(ed.caret.line);
+            while (col > 0 && iswspace(l[(size_t)col - 1])) --col;
+            while (col > 0 && !iswspace(l[(size_t)col - 1])) --col;
+            ed.moveTo({ed.caret.line, col}, shift);
+        } else {
+            ed.moveBy(0, -1, shift);
+        }
+        break;
+    case VK_RIGHT:
+        if (ctrl) {
+            int col = ed.caret.col;
+            const std::wstring& l = ed.line(ed.caret.line);
+            while (col < (int)l.size() && !iswspace(l[(size_t)col])) ++col;
+            while (col < (int)l.size() && iswspace(l[(size_t)col])) ++col;
+            ed.moveTo({ed.caret.line, col}, shift);
+        } else {
+            ed.moveBy(0, 1, shift);
+        }
+        break;
+    case VK_UP: moveVert(-1); break;
+    case VK_DOWN: moveVert(1); break;
+    case VK_HOME:
+    case VK_END:
+        if (ctrl) ed.moveDocEdge(vk == VK_END, shift);
+        else ed.moveLineEdge(vk == VK_END, shift);
+        break;
+    case VK_PRIOR:
+    case VK_NEXT: {
+        int step = std::max(1, (int)std::floor(app.viewH() / srcLineHeight()) - 2);
+        moveVert(vk == VK_NEXT ? step : -step);
         break;
     }
+    case VK_BACK:
+        if (!ed.hasSelection() && ed.caret == Pos{}) break;
+        if (ctrl && !ed.hasSelection() && ed.caret.col > 0) {
+            Pos a = ed.caret;
+            int col = a.col;
+            const std::wstring& l = ed.line(a.line);
+            while (col > 0 && iswspace(l[(size_t)col - 1])) --col;
+            while (col > 0 && !iswspace(l[(size_t)col - 1])) --col;
+            ed.anchor = {a.line, col};
+            ed.caret = a;
+            ed.snapshot(GetTickCount64());
+            ed.deleteSelection();
+        } else {
+            ed.backspace();
+        }
+        changed = true;
+        break;
+    case VK_DELETE:
+        if (!ed.hasSelection() && ed.caret.line == ed.lineCount() - 1 &&
+            ed.caret.col == (int)ed.lines.back().size()) break;
+        ed.deleteForward();
+        changed = true;
+        break;
+    case VK_RETURN:
+        ed.insertNewline(true, true);
+        changed = true;
+        break;
+    case VK_TAB:
+        ed.snapshot(GetTickCount64());
+        ed.insert(L"    ");
+        changed = true;
+        break;
+    default:
+        break;
+    }
+    updatePreviewEditor(app, changed);
+}
+
+void applyFormat(App& app, int action) {
+    if (!app.hasTab()) return;
+    prepareEditor(app);
+    Editor& ed = app.tab().ed;
+    switch ((ChromeAction)action) {
+    case ChromeAction::Bold: ed.wrapSelection(L"**", L"**"); break;
+    case ChromeAction::Italic: ed.wrapSelection(L"*", L"*"); break;
+    case ChromeAction::Strike: ed.wrapSelection(L"~~", L"~~"); break;
+    case ChromeAction::Code: ed.wrapSelection(L"`", L"`"); break;
+    case ChromeAction::H1: ed.prefixLines(L"# "); break;
+    case ChromeAction::H2: ed.prefixLines(L"## "); break;
+    case ChromeAction::H3: ed.prefixLines(L"### "); break;
+    case ChromeAction::List: ed.prefixLines(L"- "); break;
+    case ChromeAction::Quote: ed.prefixLines(L"> "); break;
+    case ChromeAction::Link: ed.wrapSelection(L"[", L"](https://)"); break;
+    case ChromeAction::Image: ed.wrapSelection(L"![", L"](image.png)"); break;
+    default: return;
+    }
+    updatePreviewEditor(app, true);
+}
+
+void findRefresh(App& app) {
+    app.matches.clear();
+    if (app.hasTab() && !app.findQuery.empty()) {
+        const Tab& tab = app.tab();
+        const std::wstring needle = lowerCopy(app.findQuery);
+        if (tab.mode == Mode::Source) {
+            collectMatches(app, tab.ed.text(), needle, -1);
+        } else {
+            for (int i = 0; i < (int)tab.doc.blocks.size(); ++i) {
+                const Block& block = tab.doc.blocks[(size_t)i];
+                if (block.kind == BKind::Table) {
+                    int cols = 0;
+                    for (const auto& row : block.cells) cols = std::max(cols, (int)row.size());
+                    for (int r = 0; r < (int)block.cells.size(); ++r) {
+                        for (int c = 0; c < (int)block.cells[(size_t)r].size(); ++c) {
+                            std::wstring text;
+                            for (const auto& run : block.cells[(size_t)r][(size_t)c]) text += run.text;
+                            collectMatches(app, text, needle, i, r * cols + c);
+                        }
+                    }
+                } else {
+                    std::wstring text = block.code;
+                    for (const auto& run : block.runs) text += run.text;
+                    collectMatches(app, text, needle, i);
+                }
+            }
+        }
+    }
+    app.findCount = (int)app.matches.size();
+    app.findIndex = app.matches.empty() ? -1 : 0;
+}
+
+void findOpenBar(App& app) {
+    if (app.hasTab()) finishPreviewEdit(app);
+    app.findOpen = true;
+    if (app.hasTab() && app.tab().mode == Mode::Source) {
+        const auto selected = app.tab().ed.selectedText();
+        if (!selected.empty() && selected.find(L'\n') == std::wstring::npos) app.findQuery = selected;
+    }
+    findRefresh(app);
+    findJump(app);
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void findClose(App& app) {
+    app.findOpen = false;
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void findType(App& app, wchar_t ch) {
+    app.findQuery += ch;
+    findRefresh(app);
+    findJump(app);
+}
+
+void findBackspace(App& app) {
+    if (app.findQuery.empty()) return;
+    if (IS_LOW_SURROGATE(app.findQuery.back()) && app.findQuery.size() > 1 &&
+        IS_HIGH_SURROGATE(app.findQuery[app.findQuery.size() - 2]))
+        app.findQuery.pop_back();
+    app.findQuery.pop_back();
+    findRefresh(app);
+    findJump(app);
+}
+
+void findJump(App& app) {
+    if (!app.hasTab() || app.findIndex < 0 || app.findIndex >= app.findCount) return;
+    Tab& tab = app.tab();
+    const auto& match = app.matches[(size_t)app.findIndex];
+    if (tab.mode == Mode::Source) {
+        const Pos start = tab.ed.indexToPos(match.offset);
+        tab.ed.moveTo(start, false);
+        tab.ed.moveTo(tab.ed.indexToPos(match.offset + app.findQuery.size()), true);
+        srcScrollToLine(app, std::max(0, start.line - 2));
+        edEnsureCaretVisible(app);
+    } else {
+        scrollToBlock(app, match.block);
+    }
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void findNext(App& app, int dir) {
+    if (!app.hasTab() || app.findQuery.empty()) return;
+    if (!app.findOpen) {
+        finishPreviewEdit(app);
+        if (app.matches.empty()) findRefresh(app);
+        app.findOpen = true;
+    }
+    if (app.findCount <= 0) return;
+    app.findIndex = (app.findIndex + dir + app.findCount) % app.findCount;
+    findJump(app);
+}
+
+void loadState(App& app) {
+    std::ifstream f(statePath().c_str());
+    if (!f) return;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("win=", 0) == 0) {
+            int l, t, w, h;
+            if (sscanf_s(line.c_str() + 4, "%d,%d,%d,%d", &l, &t, &w, &h) == 4 && w > 240 && h > 200)
+                SetWindowPos(app.hwnd, nullptr, l, t, w, h, SWP_NOZORDER);
+        } else if (line.rfind("outline=", 0) == 0) {
+            app.showOutline = line.size() > 8 && line[8] == '1';
+        } else if (line.rfind("outlineW=", 0) == 0) {
+            float w = 0.f;
+            if (sscanf_s(line.c_str() + 9, "%f", &w) == 1 && std::isfinite(w))
+                app.outlineW = std::clamp(w, App::kOutlineMinW, App::kOutlineMaxW);
+        } else if (line.rfind("toolbar=", 0) == 0) {
+            app.showToolbar = line.size() > 8 && line[8] == '1';
+        } else if (line.rfind("last=", 0) == 0) {
+            std::istringstream record(line.substr(5));
+            std::string path;
+            if (record >> std::quoted(path)) app.lastFile = widen(path.data(), path.size());
+        } else if (line.rfind("read=", 0) == 0 && app.readingPositions.size() < 100) {
+            std::istringstream record(line.substr(5));
+            std::string path;
+            int row;
+            float offset;
+            if (record >> row >> offset >> std::quoted(path) &&
+                row >= 0 && std::isfinite(offset) && !path.empty())
+                app.readingPositions.push_back({widen(path.data(), path.size()), row, offset});
+        }
+    }
+    if (app.lastFile.empty() && !app.readingPositions.empty())
+        app.lastFile = app.readingPositions.back().path;
+}
+
+void saveState(App& app) {
+    RECT rc = {};
+    GetWindowRect(app.hwnd, &rc);
+    std::wostringstream f;
+    f << "win=" << rc.left << "," << rc.top << "," << (rc.right - rc.left) << ","
+      << (rc.bottom - rc.top) << "\n";
+    f << "outline=" << (app.showOutline ? 1 : 0) << "\n";
+    f << "outlineW=" << (int)std::round(app.outlineW) << "\n";
+    f << "toolbar=" << (app.showToolbar ? 1 : 0) << "\n";
+    f << "last=" << std::quoted(app.lastFile) << '\n';
+    for (const auto& pos : app.readingPositions)
+        f << "read=" << pos.line << ' ' << pos.offset << ' ' << std::quoted(pos.path) << '\n';
+    const std::wstring path = statePath();
+    if (!path.empty()) writeAllText(path, f.str());
+}
+
+void registerShell(bool install) {
+    const wchar_t* kProgId = L"MdReader.md";
+    if (!install) {
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\MdReader.md");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\MdReader.exe");
+        HKEY k;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.md\\OpenWithProgids", 0, KEY_WRITE, &k) == ERROR_SUCCESS) {
+            RegDeleteValueW(k, kProgId);
+            RegCloseKey(k);
+        }
+        return;
+    }
+    std::wstring exe = exePath();
+    std::wstring quoted = L"\"" + exe + L"\" \"%1\"";
+    regWriteStr(L"Software\\Classes\\MdReader.md", nullptr, L"Markdown Document");
+    regWriteStr(L"Software\\Classes\\MdReader.md\\DefaultIcon", nullptr, exe + L",0");
+    regWriteStr(L"Software\\Classes\\MdReader.md\\shell\\open\\command", nullptr, quoted);
+    regWriteStr(L"Software\\Classes\\Applications\\MdReader.exe\\shell\\open\\command", nullptr, quoted);
+    regWriteStr(L"Software\\Classes\\Applications\\MdReader.exe\\Application", L"FriendlyAppName", L"MdReader");
+    regWriteStr(L"Software\\Classes\\Applications\\MdReader.exe\\Application", L"ApplicationName", L"MdReader.exe");
+    regWriteStr(L"Software\\Classes\\.md\\OpenWithList", L"a", L"MdReader.exe");
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.md\\OpenWithProgids", 0, nullptr, 0,
+                        KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(k, kProgId, 0, REG_NONE, nullptr, 0);
+        RegCloseKey(k);
+    }
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = (CREATESTRUCTW*)lp;
+        auto* app = (App*)cs->lpCreateParams;
+        app->hwnd = h;
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)app);
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
+    App* app = (App*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!app) return DefWindowProcW(h, msg, wp, lp);
+
+    switch (msg) {
     case WM_NCCALCSIZE:
         if (!wp) {
-            // Pre-layout pass: report the whole window as client area.
-            RECT wr = {};
-            GetWindowRect(h, &wr);
-            *(RECT*)lp = wr;
-            return 0;
-        }
-        if (wp) {
+            GetWindowRect(h, (RECT*)lp);
+        } else if (IsZoomed(h)) {
             auto* p = (NCCALCSIZE_PARAMS*)lp;
-            if (IsZoomed(h)) {
-                // A maximised window is inflated by the resize border; keep the
-                // content inside the work area.
-                int bx = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-                int by = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-                p->rgrc[0].left += bx;
-                p->rgrc[0].right -= bx;
-                p->rgrc[0].top += by;
-                p->rgrc[0].bottom -= by;
-            }
-            return 0;  // client area covers the whole window
+            int bx = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            int by = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            p->rgrc[0].left += bx;
+            p->rgrc[0].right -= bx;
+            p->rgrc[0].top += by;
+            p->rgrc[0].bottom -= by;
         }
-        break;
+        return 0;
+
     case WM_NCHITTEST: {
-        if (!app) break;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(h, &pt);
         RECT rc = {};
@@ -1146,55 +1004,52 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (top) return HTTOP;
             if (bottom) return HTBOTTOM;
         }
-        float x = (float)pt.x * 96.f / app->dpi;
-        float y = (float)pt.y * 96.f / app->dpi;
-        auto inside = [&](D2D1_RECT_F r) {
-            return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-        };
-        // The three caption buttons are handled as client clicks: with a custom
-        // frame the system's HTMAXBUTTON path swallows the button-down message.
-        if (inside(captionMinRect(*app)) || inside(captionMaxRect(*app)) ||
-            inside(captionCloseRect(*app)))
+        float x = dipX(*app, pt.x), y = dipY(*app, pt.y);
+        if (hitRect(captionMinRect(*app), x, y) || hitRect(captionMaxRect(*app), x, y) ||
+            hitRect(captionCloseRect(*app), x, y))
             return HTCLIENT;
-        if (captionIsEmpty(*app, x, y)) return HTCAPTION;
-        return HTCLIENT;
+        return captionIsEmpty(*app, x, y) ? HTCAPTION : HTCLIENT;
     }
+
     case WM_GETMINMAXINFO: {
         auto* info = (MINMAXINFO*)lp;
-        const float scale = (app ? app->dpi : (float)dpiOf(h)) / 96.f;
-        info->ptMinTrackSize.x = (LONG)(400.f * scale);
-        info->ptMinTrackSize.y = (LONG)(235.f * scale);
+        const float scale = app->dpi / 96.f;
+        info->ptMinTrackSize.x = (LONG)(460.f * scale);
+        info->ptMinTrackSize.y = (LONG)(280.f * scale);
         return 0;
     }
+
     case WM_NCACTIVATE:
-        if (app) InvalidateRect(h, nullptr, FALSE);
+        InvalidateRect(h, nullptr, FALSE);
         break;
+
     case WM_SIZE:
-        if (app) {
-            app->maximized = IsZoomed(h) != 0;
-            app->dpi = (float)dpiOf(h);
-            updateViewport(*app);
-            if (app->rt) {
-                RECT rc = {};
-                GetClientRect(h, &rc);
-                app->rt->SetDpi(app->dpi, app->dpi);
-                D2D1_SIZE_U sz = {(UINT)rc.right, (UINT)rc.bottom};
-                app->rt->Resize(sz);
-                if (app->hasTab() && app->tab().mode == Mode::Preview) reflowAnchor(*app);
-                InvalidateRect(h, nullptr, FALSE);
+        app->maximized = IsZoomed(h) != 0;
+        app->dpi = (float)dpiOf(h);
+        updateViewport(*app);
+        if (app->rt) {
+            RECT rc = {};
+            GetClientRect(h, &rc);
+            app->rt->SetDpi(app->dpi, app->dpi);
+            app->rt->Resize({(UINT)rc.right, (UINT)rc.bottom});
+            if (app->hasTab()) {
+                if (app->tab().mode == Mode::Preview) reflowAnchor(*app);
+                else srcSyncLayout(*app);
             }
+            InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
-    case WM_DPICHANGED:
-        if (app) {
-            app->dpi = (float)HIWORD(wp);
-            RECT* r = (RECT*)lp;
-            SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+
+    case WM_DPICHANGED: {
+        app->dpi = (float)HIWORD(wp);
+        RECT* r = (RECT*)lp;
+        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
+    }
+
     case WM_ERASEBKGND:
-        if (app && !app->rt) {
+        if (!app->rt) {
             HBRUSH b = CreateSolidBrush(themeBgColorRef(app->themeDark));
             RECT rc = {};
             GetClientRect(h, &rc);
@@ -1202,37 +1057,33 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DeleteObject(b);
         }
         return 1;
+
     case WM_APP_INIT:
-        if (app) {
-            if (!initGraphics(*app)) {
-                MessageBoxW(h, L"Direct2D \u521d\u59cb\u5316\u5931\u8d25", L"MdReader", MB_ICONERROR);
-                return 0;
-            }
-            app->dpi = (float)dpiOf(h);
-            updateViewport(*app);
-            createTarget(*app);
-            DragAcceptFiles(h, TRUE);
-            if (!app->pendingFile.empty())
-                openPath(*app, app->pendingFile);
-            else if (!app->lastFile.empty())
-                openDocument(*app, app->lastFile, false);
-            if (!app->hasTab()) newTab(*app, L"", L"");
-            SetTimer(h, 3, 1000, nullptr);
-            InvalidateRect(h, nullptr, FALSE);
+        if (!initGraphics(*app)) {
+            MessageBoxW(h, L"Direct2D 初始化失败", L"MdReader", MB_ICONERROR);
+            return 0;
         }
+        app->dpi = (float)dpiOf(h);
+        updateViewport(*app);
+        createTarget(*app);
+        DragAcceptFiles(h, TRUE);
+        if (!app->pendingFile.empty()) openPath(*app, app->pendingFile);
+        else if (!app->lastFile.empty()) openDocument(*app, app->lastFile, false);
+        if (!app->hasTab()) newTab(*app, L"", L"");
+        SetTimer(h, 3, 1000, nullptr);
+        InvalidateRect(h, nullptr, FALSE);
         return 0;
+
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(h, &ps);
-        if (app) {
-            if (app->hasTab() && app->tab().mode == Mode::Preview) ensureLayoutForView(*app);
-            paint(*app);
-        }
+        if (app->hasTab() && app->tab().mode == Mode::Preview) ensureLayoutForView(*app);
+        paint(*app);
         EndPaint(h, &ps);
         return 0;
     }
+
     case WM_TIMER:
-        if (!app) return 0;
         if (wp == 1) {
             if (app->hasTab() && app->tab().mode == Mode::Preview) {
                 layoutStep(*app, 1e9f, 8);
@@ -1251,195 +1102,210 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             for (int i = 0; i < (int)app->tabs.size(); ++i) checkExternalFile(*app, i);
         }
         return 0;
+
     case WM_APP_IMAGE:
-        if (app) {
-            imagePoll(*app);
-            InvalidateRect(h, nullptr, FALSE);
-        }
+        imagePoll(*app);
+        InvalidateRect(h, nullptr, FALSE);
         return 0;
-    case WM_LBUTTONDOWN:
-        if (app) {
-            float x = dipX(*app, GET_X_LPARAM(lp));
-            float y = dipY(*app, GET_Y_LPARAM(lp));
-            auto in = [&](D2D1_RECT_F r) {
-                return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-            };
-            if (in(captionCloseRect(*app))) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
-            if (in(captionMaxRect(*app))) {
-                ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
-                return 0;
-            }
-            if (in(captionMinRect(*app))) { ShowWindow(h, SW_MINIMIZE); return 0; }
-            ChromeHit hit = chromeHitTest(*app, x, y);
-            if (hit.action != ChromeAction::None) {
-                handleChrome(*app, hit.action, hit.index);
-                return 0;
-            }
-            if (app->findOpen) return 0;
-            if (y < app->contentTop()) return 0;
-            if (app->hasTab()) {
-                if (app->tab().mode == Mode::Source) {
-                    edMouseDown(*app, x, y, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
-                    positionIme(*app);
-                } else {
-                    if (app->showOutline && x >= app->contentRight()) {
-                        finishPreviewEdit(*app);
-                        int oi = outlineHit(*app, x, y);
-                        if (oi >= 0) scrollToBlock(*app, app->tab().toc[(size_t)oi].blockIndex);
-                        return 0;
-                    }
-                    if (y >= app->vh - app->statusH) { finishPreviewEdit(*app); return 0; }
-                    const bool extend = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                    const bool editLink = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-                    const int link = previewLinkAt(*app, x, y);
-                    if (link >= 0 && !extend && !editLink) {
-                        openPreviewLink(*app, link);
-                        return 0;
-                    }
-                    ScrollGeom g = scrollGeom(*app);
-                    if (g.visible && x >= g.trackX - 6.f && x <= g.trackX + g.trackW + 6.f) {
-                        if (y >= g.thumbY && y <= g.thumbY + g.thumbH) {
-                            app->dragGrab = y - g.thumbY;
-                        } else {
-                            app->dragGrab = g.thumbH * 0.5f;
-                            scrollToThumb(*app, y - app->dragGrab);
-                        }
-                        app->dragThumb = true;
-                        SetCapture(h);
-                    } else {
-                        edMouseDown(*app, x, y, extend);
-                        positionIme(*app);
-                    }
-                }
-            }
+
+    case WM_LBUTTONDOWN: {
+        float x = dipX(*app, GET_X_LPARAM(lp));
+        float y = dipY(*app, GET_Y_LPARAM(lp));
+        if (hitRect(captionCloseRect(*app), x, y)) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
+        if (hitRect(captionMaxRect(*app), x, y)) {
+            ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
+            return 0;
         }
+        if (hitRect(captionMinRect(*app), x, y)) { ShowWindow(h, SW_MINIMIZE); return 0; }
+
+        ChromeHit hit = chromeHitTest(*app, x, y);
+        if (hit.action != ChromeAction::None) {
+            handleChrome(*app, hit.action, hit.index);
+            return 0;
+        }
+        if (app->findOpen && hitRect(findBarRect(*app), x, y)) return 0;
+        if (app->showToolbar && hitRect(floatingToolbarRect(*app), x, y)) return 0;
+        if (y < app->cardTop() || y > app->cardBottom()) {
+            if (app->hasTab()) finishPreviewEdit(*app);
+            return 0;
+        }
+
+        // Resizable outline sash drag
+        if (onOutlineSash(*app, x, y)) {
+            app->dragOutline = true;
+            app->dragOutlineStartX = x;
+            app->dragOutlineStartW = app->outlineW;
+            SetCapture(h);
+            return 0;
+        }
+
+        if (!app->hasTab()) return 0;
+
+        // Outline item click (works in both Preview and Source modes)
+        if (app->showOutline && x >= app->outlineCardRect().left) {
+            finishPreviewEdit(*app);
+            int oi = outlineHit(*app, x, y);
+            if (oi >= 0) scrollToBlock(*app, app->tab().toc[(size_t)oi].blockIndex);
+            return 0;
+        }
+
+        // Scrollbar drag (works in both Preview and Source modes)
+        ScrollGeom g = scrollGeom(*app);
+        if (g.visible && x >= g.trackX - 6.f && x <= g.trackX + g.trackW + 6.f) {
+            app->dragGrab = (y >= g.thumbY && y <= g.thumbY + g.thumbH) ? (y - g.thumbY) : (g.thumbH * 0.5f);
+            if (y < g.thumbY || y > g.thumbY + g.thumbH) scrollToThumb(*app, y - app->dragGrab);
+            app->dragThumb = true;
+            SetCapture(h);
+            return 0;
+        }
+
+        if (app->findOpen) findClose(*app);
+
+        const bool extend = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (app->tab().mode == Mode::Preview) {
+            const bool editLink = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            int link = previewLinkAt(*app, x, y);
+            if (link >= 0 && !extend && !editLink) { openPreviewLink(*app, link); return 0; }
+        }
+        edMouseDown(*app, x, y, extend);
+        positionIme(*app);
         return 0;
+    }
+
     case WM_SETCURSOR:
-        if (app && LOWORD(lp) == HTCLIENT) {
+        if (LOWORD(lp) == HTCLIENT) {
             POINT pt;
             GetCursorPos(&pt);
             ScreenToClient(h, &pt);
             const float x = dipX(*app, pt.x), y = dipY(*app, pt.y);
+            if (app->dragOutline || onOutlineSash(*app, x, y)) {
+                SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_SIZEWE));
+                return TRUE;
+            }
             if (previewLinkAt(*app, x, y) >= 0) {
-                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
+                SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_HAND));
                 return TRUE;
             }
         }
         break;
+
     case WM_CAPTURECHANGED:
-        if (app) app->dragThumb = app->selecting = false;
+        app->dragThumb = app->selecting = app->dragOutline = false;
         return 0;
+
     case WM_KILLFOCUS:
-        if (app && app->hasTab()) {
+        if (app->hasTab()) {
             app->composing = false;
             app->pendingSurrogate = 0;
             finishPreviewEdit(*app);
             InvalidateRect(h, nullptr, FALSE);
         }
         break;
+
     case WM_LBUTTONUP:
-        if (app) {
-            if (app->dragThumb) { app->dragThumb = false; ReleaseCapture(); }
-            if (app->selecting) { app->selecting = false; ReleaseCapture(); }
+        if (app->dragThumb || app->selecting || app->dragOutline) {
+            app->dragThumb = app->selecting = app->dragOutline = false;
+            ReleaseCapture();
+            InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
-    case WM_MOUSEMOVE:
-        if (app) {
-            float x = dipX(*app, GET_X_LPARAM(lp));
-            float y = dipY(*app, GET_Y_LPARAM(lp));
-            if (app->dragThumb) {
-                scrollToThumb(*app, y - app->dragGrab);
-                return 0;
+
+    case WM_MOUSEMOVE: {
+        float x = dipX(*app, GET_X_LPARAM(lp));
+        float y = dipY(*app, GET_Y_LPARAM(lp));
+        if (app->dragOutline) {
+            app->outlineW = app->dragOutlineStartW + (app->dragOutlineStartX - x);
+            clampOutlineWidth(*app);
+            if (app->hasTab()) {
+                if (app->tab().mode == Mode::Preview) reflowAnchor(*app);
+                else srcSyncLayout(*app);
             }
-            if (app->selecting) {
-                edMouseDrag(*app, x, y);
-                return 0;
-            }
-            int nc = 0;
-            auto inBtn = [&](D2D1_RECT_F r) {
-                return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-            };
-            if (inBtn(captionMinRect(*app))) nc = 1;
-            else if (inBtn(captionMaxRect(*app))) nc = 2;
-            else if (inBtn(captionCloseRect(*app))) nc = 3;
-            if (nc != app->ncHover) {
-                app->ncHover = nc;
-                InvalidateRect(h, nullptr, FALSE);
-            }
-            int hover = toolButtonIndexAt(*app, x, y);
-            const auto tabHit = chromeHitTest(*app, x, y);
-            const int closeTab = tabHit.action == ChromeAction::CloseTab ? tabHit.index : -1;
-            if (hover != app->hoverBtn || closeTab != app->hoverCloseTab) {
-                app->hoverBtn = hover;
-                app->hoverCloseTab = closeTab;
-                InvalidateRect(h, nullptr, FALSE);
-            }
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        if (app->dragThumb) { scrollToThumb(*app, y - app->dragGrab); return 0; }
+        if (app->selecting) { edMouseDrag(*app, x, y); return 0; }
+
+        int nc = 0;
+        if (hitRect(captionMinRect(*app), x, y)) nc = 1;
+        else if (hitRect(captionMaxRect(*app), x, y)) nc = 2;
+        else if (hitRect(captionCloseRect(*app), x, y)) nc = 3;
+
+        int hover = chromeHoverButtonAt(*app, x, y);
+        ChromeHit hit = chromeHitTest(*app, x, y);
+        int hTab = (hit.action == ChromeAction::SelectTab || hit.action == ChromeAction::CloseTab) ? hit.index : -1;
+        int closeTab = hit.action == ChromeAction::CloseTab ? hit.index : -1;
+        bool sash = onOutlineSash(*app, x, y);
+
+        if (nc != app->ncHover || hover != app->hoverBtn || hTab != app->hoverTab ||
+            closeTab != app->hoverCloseTab || sash != app->hoverSash) {
+            app->ncHover = nc;
+            app->hoverBtn = hover;
+            app->hoverTab = hTab;
+            app->hoverCloseTab = closeTab;
+            app->hoverSash = sash;
+            InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
+    }
+
     case WM_MOUSEWHEEL:
-        if (app && app->hasTab()) {
+        if (app->hasTab()) {
             POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(h, &pt);
             float x = dipX(*app, pt.x);
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
-            if (app->showOutline && x >= app->contentRight()) {
+            if (app->showOutline && x >= app->outlineCardRect().left) {
                 scrollOutline(*app, -delta / 120.f * 78.f);
-                return 0;
-            }
-            if (app->tab().mode == Mode::Source) {
-                if (GetKeyState(VK_SHIFT) & 0x8000) {
-                    app->tab().ed.scrollX =
-                        std::max(0.f, app->tab().ed.scrollX - delta / 120.f * 60.f);
-                    InvalidateRect(h, nullptr, FALSE);
-                } else {
-                    edMoveCaretLine(*app, -(delta / 120) * 3);
-                }
                 return 0;
             }
             UINT lines = 3;
             SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
             if (lines == 0) lines = 3;
-            scrollTo(*app, app->tab().scrollY - (float)delta / 120.f * lines * 22.f);
+            float dy = -(float)delta / 120.f * (float)lines * 22.f;
+            if (app->tab().mode == Mode::Source) srcScrollBy(*app, dy);
+            else scrollTo(*app, app->tab().scrollY + dy);
         }
         return 0;
-    case WM_CHAR:
-        if (app) {
-            wchar_t c = (wchar_t)wp;
-            if (app->findOpen) {
-                if (c >= 32 && c != 127) findType(*app, c);
-                return 0;
-            }
-            if (app->hasTab()) {
-                // Enter and Tab arrive through WM_KEYDOWN; ignore the WM_CHAR copies.
-                if (c == L'\r' || c == L'\t') return 0;
-                if (c == L' ' && app->tab().mode == Mode::Preview && app->tab().editFirst < 0 &&
-                    !app->tab().doc.blocks.empty()) return 0;
-                if (IS_HIGH_SURROGATE(c)) {
-                    app->pendingSurrogate = c;
-                } else if (c >= 32 && c != 127) {
-                    std::wstring text;
-                    if (IS_LOW_SURROGATE(c)) {
-                        if (!app->pendingSurrogate) return 0;
-                        text += app->pendingSurrogate;
-                    }
-                    app->pendingSurrogate = 0;
-                    text += c;
-                    edInsertText(*app, text);
+
+    case WM_CHAR: {
+        wchar_t c = (wchar_t)wp;
+        if (app->findOpen) {
+            if (c >= 32 && c != 127) findType(*app, c);
+            return 0;
+        }
+        if (app->hasTab()) {
+            if (c == L'\r' || c == L'\t') return 0;
+            if (c == L' ' && app->tab().mode == Mode::Preview && app->tab().editFirst < 0 &&
+                !app->tab().doc.blocks.empty()) return 0;
+            if (IS_HIGH_SURROGATE(c)) {
+                app->pendingSurrogate = c;
+            } else if (c >= 32 && c != 127) {
+                std::wstring text;
+                if (IS_LOW_SURROGATE(c)) {
+                    if (!app->pendingSurrogate) return 0;
+                    text += app->pendingSurrogate;
                 }
-                return 0;
+                app->pendingSurrogate = 0;
+                text += c;
+                edInsertText(*app, text);
             }
         }
         return 0;
+    }
+
     case WM_IME_STARTCOMPOSITION:
-        if (app) { app->composing = true; positionIme(*app); }
+        app->composing = true;
+        positionIme(*app);
         break;
+
     case WM_IME_ENDCOMPOSITION:
-        if (app) app->composing = false;
+        app->composing = false;
         break;
+
     case WM_IME_COMPOSITION:
-        if (app && (lp & GCS_RESULTSTR)) {
-            HIMC imc = ImmGetContext(h);
-            if (imc) {
+        if (lp & GCS_RESULTSTR) {
+            if (HIMC imc = ImmGetContext(h)) {
                 LONG bytes = ImmGetCompositionStringW(imc, GCS_RESULTSTR, nullptr, 0);
                 if (bytes > 0) {
                     std::wstring s((size_t)(bytes / sizeof(wchar_t)), L'\0');
@@ -1457,61 +1323,60 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         positionIme(*app);
         return 0;
+
     case WM_KEYDOWN:
-        if (app) {
-            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-            onKeyDown(*app, wp, ctrl, shift, alt);
-        }
+        onKeyDown(*app, wp, (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                  (GetKeyState(VK_SHIFT) & 0x8000) != 0);
         return 0;
+
     case WM_DROPFILES: {
         HDROP hd = (HDROP)wp;
         UINT n = DragQueryFileW(hd, 0xFFFFFFFF, nullptr, 0);
-        if (app) {
-            for (UINT i = 0; i < n; ++i) {
-                wchar_t path[1024] = L"";
-                DragQueryFileW(hd, i, path, 1024);
-                openPath(*app, path);
-            }
+        for (UINT i = 0; i < n; ++i) {
+            wchar_t path[1024] = L"";
+            DragQueryFileW(hd, i, path, 1024);
+            openPath(*app, path);
         }
         DragFinish(hd);
         return 0;
     }
+
     case WM_COPYDATA: {
         auto* cds = (COPYDATASTRUCT*)lp;
-        if (app && cds && cds->dwData == 1 && cds->lpData)
-            openPath(*app, (const wchar_t*)cds->lpData);
+        if (cds && cds->dwData == 1 && cds->lpData) openPath(*app, (const wchar_t*)cds->lpData);
         return 1;
     }
+
     case WM_SETTINGCHANGE:
-        if (app && !app->forceTheme && lp && wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0) {
+        if (!app->forceTheme && lp && wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0) {
             bool dark = systemDark();
             if (dark != app->themeDark) {
                 app->themeDark = dark;
                 applyTheme(*app);
-                applyDarkTitleBar(h, dark);
+                applyWindowChrome(h, dark);
                 InvalidateRect(h, nullptr, FALSE);
             }
         }
         return 0;
-    case WM_CLOSE:
-        if (app) {
-            if (app->closing) return 0;
-            app->closing = true;
-            const int previousActive = app->active;
-            const std::wstring previousLast = app->lastFile;
-            for (int i = 0; i < (int)app->tabs.size(); ++i)
-                if (!confirmClose(*app, i)) { app->closing = false; return 0; }
-            if (app->hasTab()) finishPreviewEdit(*app);
-            for (const auto& tab : app->tabs) rememberReadingPosition(*app, tab);
-            if (previousActive >= 0 && !app->tabs[(size_t)previousActive].path.empty())
-                app->lastFile = app->tabs[(size_t)previousActive].path;
-            else if (!previousLast.empty()) app->lastFile = previousLast;
-            saveState(*app);
-        }
+
+    case WM_CLOSE: {
+        if (app->closing) return 0;
+        app->closing = true;
+        const int prevActive = app->active;
+        const std::wstring prevLast = app->lastFile;
+        for (int i = 0; i < (int)app->tabs.size(); ++i)
+            if (!confirmClose(*app, i)) { app->closing = false; return 0; }
+        if (app->hasTab()) finishPreviewEdit(*app);
+        for (const auto& tab : app->tabs) rememberReadingPosition(*app, tab);
+        if (prevActive >= 0 && prevActive < (int)app->tabs.size() && !app->tabs[(size_t)prevActive].path.empty())
+            app->lastFile = app->tabs[(size_t)prevActive].path;
+        else if (!prevLast.empty())
+            app->lastFile = prevLast;
+        saveState(*app);
         DestroyWindow(h);
         return 0;
+    }
+
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -1520,9 +1385,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
-    typedef BOOL(WINAPI * SetDpiCtx)(HANDLE);
-    if (auto fn = (SetDpiCtx)GetProcAddress(GetModuleHandleW(L"user32.dll"),
-                                            "SetProcessDpiAwarenessContext"))
+    using SetDpiCtx = BOOL(WINAPI*)(HANDLE);
+    if (auto fn = (SetDpiCtx)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"))
         fn((HANDLE)-4);
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1548,13 +1412,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"MDReader.SingleInstance");
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND prev = FindWindowW(L"MdReaderWindow", nullptr);
-        if (prev) {
+        if (HWND prev = FindWindowW(L"MdReaderWindow", nullptr)) {
             if (!openArg.empty()) {
-                COPYDATASTRUCT cds = {};
-                cds.dwData = 1;
-                cds.cbData = (DWORD)((openArg.size() + 1) * sizeof(wchar_t));
-                cds.lpData = (void*)openArg.c_str();
+                COPYDATASTRUCT cds = {1, (DWORD)((openArg.size() + 1) * sizeof(wchar_t)), (void*)openArg.c_str()};
                 SendMessageW(prev, WM_COPYDATA, 0, (LPARAM)&cds);
             }
             ShowWindow(prev, SW_RESTORE);
@@ -1574,13 +1434,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
     if (!RegisterClassExW(&wc)) return 1;
 
     HWND hwnd = CreateWindowExW(0, L"MdReaderWindow", L"MdReader", WS_OVERLAPPEDWINDOW,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 1100, 900, nullptr, nullptr, hInst,
-                                &app);
+                                CW_USEDEFAULT, CW_USEDEFAULT, 1180, 820, nullptr, nullptr, hInst, &app);
     if (!hwnd) return 1;
 
     app.pendingFile = openArg;
-    applyWindowShape(hwnd);
-    applyDarkTitleBar(hwnd, app.themeDark);
+    applyWindowChrome(hwnd, app.themeDark);
     ShowWindow(hwnd, nShow);
     UpdateWindow(hwnd);
     loadState(app);
