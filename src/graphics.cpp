@@ -368,6 +368,7 @@ bool initGraphics(App& app) {
 void releaseTarget(App& app) {
     imageReleaseDeviceResources();
     app.rt.reset();
+    app.hwndRt.reset();
     ComPtr<ID2D1SolidColorBrush>* brushes[] = {
         &app.brShell, &app.brBg, &app.brPanel, &app.brSurface, &app.brSurfaceStrong, &app.brBorder,
         &app.brText, &app.brMuted, &app.brFaint, &app.brCodeBg, &app.brCodeText, &app.brQuote,
@@ -375,6 +376,19 @@ void releaseTarget(App& app) {
         &app.brHilite, &app.brHiliteBorder, &app.brKw, &app.brStr, &app.brCom, &app.brNum,
     };
     for (auto* b : brushes) b->reset();
+}
+
+void initTargetBrushes(App& app) {
+    if (!app.rt) return;
+    app.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    ComPtr<ID2D1SolidColorBrush>* brushes[] = {
+        &app.brShell, &app.brBg, &app.brPanel, &app.brSurface, &app.brSurfaceStrong, &app.brBorder,
+        &app.brText, &app.brMuted, &app.brFaint, &app.brCodeBg, &app.brCodeText, &app.brQuote,
+        &app.brTableHead, &app.brTableLine, &app.brThumb, &app.brSel,
+        &app.brHilite, &app.brHiliteBorder, &app.brKw, &app.brStr, &app.brCom, &app.brNum,
+    };
+    for (auto* b : brushes) app.rt->CreateSolidColorBrush(rgb(0), b->put());
+    applyTheme(app);
 }
 
 void createTarget(App& app) {
@@ -391,17 +405,10 @@ void createTarget(App& app) {
     rtp.dpiY = app.dpi;
 
     D2D1_HWND_RENDER_TARGET_PROPERTIES htp = {app.hwnd, {pw, ph}, D2D1_PRESENT_OPTIONS_NONE};
-    if (FAILED(app.d2d->CreateHwndRenderTarget(&rtp, &htp, app.rt.put()))) return;
-    app.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-
-    ComPtr<ID2D1SolidColorBrush>* brushes[] = {
-        &app.brShell, &app.brBg, &app.brPanel, &app.brSurface, &app.brSurfaceStrong, &app.brBorder,
-        &app.brText, &app.brMuted, &app.brFaint, &app.brCodeBg, &app.brCodeText, &app.brQuote,
-        &app.brTableHead, &app.brTableLine, &app.brThumb, &app.brSel,
-        &app.brHilite, &app.brHiliteBorder, &app.brKw, &app.brStr, &app.brCom, &app.brNum,
-    };
-    for (auto* b : brushes) app.rt->CreateSolidColorBrush(rgb(0), b->put());
-    applyTheme(app);
+    if (FAILED(app.d2d->CreateHwndRenderTarget(&rtp, &htp, app.hwndRt.put()))) return;
+    app.hwndRt->AddRef();
+    app.rt = ComPtr<ID2D1RenderTarget>(app.hwndRt.get());
+    initTargetBrushes(app);
 }
 
 void applyTheme(App& app) {
@@ -643,6 +650,7 @@ void paint(App& app) {
     app.rt->DrawRoundedRectangle(cardRR, app.brBorder.get(), 1.f);
     if (app.hasTab() && app.showOutline) drawOutline(app);
     drawChrome(app);
+    translateDraw(app);
 
     HRESULT hr = app.rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {

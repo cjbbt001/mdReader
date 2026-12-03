@@ -226,6 +226,51 @@ bool previewCaretPoint(App& app, float& x, float& y, float& height) {
     return true;
 }
 
+bool previewSelectionRect(App& app, D2D1_RECT_F& out) {
+    if (!app.hasTab()) return false;
+    const Tab& tab = app.tab();
+    const PreviewEdit& edit = tab.lay.edit;
+    if (edit.block < 0 || !tab.ed.hasSelection()) return false;
+
+    Pos start, end;
+    tab.ed.selRange(&start, &end);
+    const UINT32 first = (UINT32)editOffset(tab, start);
+    const UINT32 last = (UINT32)editOffset(tab, end);
+    if (last <= first) return false;
+
+    bool found = false;
+    D2D1_RECT_F bounds = {};
+    const float yShift = app.contentTop() - tab.scrollY;
+    auto collect = [&](IDWriteTextLayout* layout, float x, UINT32 offset, UINT32 limit) {
+        if (!layout) return;
+        const UINT32 from = std::max(first, offset);
+        const UINT32 to = std::min(last, limit);
+        if (to <= from) return;
+        UINT32 count = 0;
+        layout->HitTestTextRange(from - offset, to - from, x, edit.y + yShift, nullptr, 0, &count);
+        if (!count) return;
+        std::vector<DWRITE_HIT_TEST_METRICS> hits(count);
+        if (FAILED(layout->HitTestTextRange(from - offset, to - from, x, edit.y + yShift,
+                                            hits.data(), count, &count)))
+            return;
+        for (const auto& h : hits) {
+            D2D1_RECT_F r = rect(h.left, h.top, h.left + h.width, h.top + h.height);
+            if (!found) { bounds = r; found = true; }
+            else {
+                bounds.left = std::min(bounds.left, r.left);
+                bounds.top = std::min(bounds.top, r.top);
+                bounds.right = std::max(bounds.right, r.right);
+                bounds.bottom = std::max(bounds.bottom, r.bottom);
+            }
+        }
+    };
+    collect(edit.prefix.get(), edit.prefixX, 0, edit.prefixLength);
+    collect(edit.text.get(), edit.x, edit.prefixLength, UINT32_MAX);
+    if (!found) return false;
+    out = bounds;
+    return true;
+}
+
 bool previewMoveVertical(App& app, int deltaRows, bool extend) {
     Tab& tab = app.tab();
     const PreviewEdit& edit = tab.lay.edit;

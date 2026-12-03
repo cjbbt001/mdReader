@@ -4,17 +4,20 @@
 #include "layout.h"
 #include "tab.h"
 #include "theme.h"
+#include "translate.h"
 #include <algorithm>
 
 #define WM_APP_INIT (WM_APP + 2)
 #define WM_APP_IMAGE (WM_APP + 3)
+#define WM_APP_TRANSLATE (WM_APP + 4)
 
 struct App {
     HWND hwnd = nullptr;
 
     ComPtr<ID2D1Factory> d2d;
     ComPtr<IDWriteFactory> dwrite;
-    ComPtr<ID2D1HwndRenderTarget> rt;
+    ComPtr<ID2D1HwndRenderTarget> hwndRt;
+    ComPtr<ID2D1RenderTarget> rt;
 
     ComPtr<ID2D1SolidColorBrush> brShell, brBg, brPanel, brSurface, brSurfaceStrong, brBorder,
         brText, brMuted, brFaint, brCodeBg, brCodeText, brQuote,
@@ -101,11 +104,13 @@ struct App {
     int forceTheme = 0;  // 0 = follow system, 1 = dark, 2 = light
     std::wstring pendingFile;
     std::wstring lastFile;
+    TranslateState translate;
 };
 
 bool initGraphics(App& app);
 void releaseTarget(App& app);
 void createTarget(App& app);
+void initTargetBrushes(App& app);
 void applyTheme(App& app);
 void paint(App& app);
 
@@ -135,6 +140,7 @@ void openLinkTarget(App& app, std::wstring target);
 bool linkInLineAt(const std::wstring& line, int col, std::wstring* out = nullptr);
 bool srcLinkAt(App& app, float x, float y, std::wstring* out = nullptr);
 bool previewCaretPoint(App& app, float& x, float& y, float& height);
+bool previewSelectionRect(App& app, D2D1_RECT_F& out);
 void revealPreviewCaret(App& app, bool scrollVertically = true);
 void drawPreviewEditor(App& app);
 int blockForLine(const Doc& doc, int line);
@@ -146,6 +152,7 @@ void srcDraw(App& app);
 void srcSyncLayout(App& app);
 void srcHitTestPoint(App& app, float x, float y, Pos* p);
 bool srcCaretPoint(App& app, float& x, float& y, float& height);
+bool srcSelectionRect(App& app, D2D1_RECT_F& out);
 void srcMoveVertical(App& app, int deltaRows, bool extend);
 void srcScrollBy(App& app, float dy);
 void srcScrollTo(App& app, float y);
@@ -202,6 +209,7 @@ void requestImage(App& app, const std::wstring& path);
 ID2D1Bitmap* imageBitmap(const std::wstring& path);
 void drawImageBlock(App& app, const Item& it, const std::wstring& path);
 bool saveClipboardImage(HWND owner, const std::wstring& path);
+bool httpFetchBytes(const std::wstring& rawUrl, const wchar_t* acceptHeader, std::vector<BYTE>& out);
 
 // ---- syntax highlighting ----
 void highlightCode(const std::wstring& code, const std::wstring& lang, std::vector<Run>& out);

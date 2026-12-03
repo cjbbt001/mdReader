@@ -314,8 +314,8 @@ std::wstring quoteArg(const std::wstring& arg) {
 }
 
 bool fetchWithCurl(const std::wstring& url, const std::wstring& proxy,
-                   const std::wstring& referer, bool revokeBestEffort,
-                   std::vector<BYTE>& out, DWORD* exitCodeOut) {
+                   const std::wstring& referer, const wchar_t* acceptHeader,
+                   bool revokeBestEffort, std::vector<BYTE>& out, DWORD* exitCodeOut) {
     if (exitCodeOut) *exitCodeOut = 1;
     const std::wstring& curl = systemCurlPath();
     if (curl.empty()) return false;
@@ -328,8 +328,10 @@ bool fetchWithCurl(const std::wstring& url, const std::wstring& proxy,
     if (revokeBestEffort) cmd += L" --ssl-revoke-best-effort";
     cmd += L" -A ";
     cmd += quoteArg(kUserAgent);
-    cmd += L" -H ";
-    cmd += quoteArg(kAcceptHeader);
+    if (acceptHeader && *acceptHeader) {
+        cmd += L" -H ";
+        cmd += quoteArg(acceptHeader);
+    }
     if (!referer.empty()) {
         cmd += L" -e ";
         cmd += quoteArg(referer);
@@ -412,7 +414,8 @@ bool fetchWithCurl(const std::wstring& url, const std::wstring& proxy,
 }
 
 bool fetchWithWinHttp(const std::wstring& url, const std::wstring& referer,
-                      std::vector<BYTE>& out, DWORD* httpStatusOut) {
+                      const wchar_t* acceptHeader, std::vector<BYTE>& out,
+                      DWORD* httpStatusOut) {
     if (httpStatusOut) *httpStatusOut = 0;
     URL_COMPONENTS uc = {};
     uc.dwStructSize = sizeof(uc);
@@ -450,9 +453,11 @@ bool fetchWithWinHttp(const std::wstring& url, const std::wstring& referer,
                                                referer.empty() ? WINHTTP_NO_REFERER : referer.c_str(),
                                                WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
         if (request) {
-            std::wstring accept = std::wstring(kAcceptHeader) + L"\r\n";
-            WinHttpAddRequestHeaders(request, accept.c_str(), (DWORD)-1,
-                                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+            if (acceptHeader && *acceptHeader) {
+                std::wstring accept = std::wstring(acceptHeader) + L"\r\n";
+                WinHttpAddRequestHeaders(request, accept.c_str(), (DWORD)-1,
+                                         WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+            }
             if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(request, nullptr)) {
@@ -488,7 +493,8 @@ bool fetchWithWinHttp(const std::wstring& url, const std::wstring& referer,
     return ok;
 }
 
-bool downloadRemoteImage(const std::wstring& rawUrl, std::vector<BYTE>& out) {
+bool downloadHttpBytes(const std::wstring& rawUrl, const wchar_t* acceptHeader,
+                       std::vector<BYTE>& out) {
     std::wstring url = normalizeHttpUrl(rawUrl);
     if (url.empty()) return false;
 
@@ -500,33 +506,38 @@ bool downloadRemoteImage(const std::wstring& rawUrl, std::vector<BYTE>& out) {
     if (!systemCurlPath().empty()) {
         DWORD code = 0;
         bool useRevoke = curlSupportsRevokeFlag.load(std::memory_order_relaxed);
-        if (fetchWithCurl(url, proxy, {}, useRevoke, out, &code)) return true;
+        if (fetchWithCurl(url, proxy, {}, acceptHeader, useRevoke, out, &code)) return true;
         if (code == 2 && useRevoke) {
             curlSupportsRevokeFlag.store(false, std::memory_order_relaxed);
             useRevoke = false;
-            if (fetchWithCurl(url, proxy, {}, false, out, &code)) return true;
+            if (fetchWithCurl(url, proxy, {}, acceptHeader, false, out, &code)) return true;
         }
         if (code == 22) {
             // HTTP error (e.g. 403 hotlink check): retry with same-origin Referer
-            if (!referer.empty() && fetchWithCurl(url, proxy, referer, useRevoke, out, &code))
+            if (!referer.empty() && fetchWithCurl(url, proxy, referer, acceptHeader, useRevoke, out, &code))
                 return true;
         } else {
             // Transient network / TLS handshake error (e.g. cold TUN/proxy connection): retry once
             Sleep(300);
-            if (fetchWithCurl(url, proxy, {}, useRevoke, out, &code)) return true;
-            if (code == 22 && !referer.empty() && fetchWithCurl(url, proxy, referer, useRevoke, out, &code))
+            if (fetchWithCurl(url, proxy, {}, acceptHeader, useRevoke, out, &code)) return true;
+            if (code == 22 && !referer.empty() &&
+                fetchWithCurl(url, proxy, referer, acceptHeader, useRevoke, out, &code))
                 return true;
         }
     }
 
     DWORD status = 0;
-    if (fetchWithWinHttp(url, {}, out, &status)) return true;
+    if (fetchWithWinHttp(url, {}, acceptHeader, out, &status)) return true;
     out.clear();
     if ((status == 401 || status == 403) && !referer.empty() &&
-        fetchWithWinHttp(url, referer, out, &status))
+        fetchWithWinHttp(url, referer, acceptHeader, out, &status))
         return true;
     out.clear();
     return false;
+}
+
+bool downloadRemoteImage(const std::wstring& rawUrl, std::vector<BYTE>& out) {
+    return downloadHttpBytes(rawUrl, kAcceptHeader, out);
 }
 
 void decodeFromDecoder(IWICImagingFactory* factory, IWICBitmapDecoder* dec, Decoded* out) {
@@ -810,4 +821,8 @@ bool saveClipboardImage(HWND owner, const std::wstring& file) {
     GlobalUnlock(h);
     CloseClipboard();
     return ok;
+}
+
+bool httpFetchBytes(const std::wstring& rawUrl, const wchar_t* acceptHeader, std::vector<BYTE>& out) {
+    return downloadHttpBytes(rawUrl, acceptHeader, out);
 }

@@ -410,17 +410,19 @@ void drawStatus(App& app) {
 
     if (!app.hoverLink.empty() && app.vw > 520.f) {
         app.rt->DrawText(app.hoverLink.c_str(), (UINT32)app.hoverLink.size(), app.fmtStatusMid.get(),
-                         rect(leftMax + 12.f, y, app.vw - 102.f, app.vh),
+                         rect(leftMax + 12.f, y, app.vw - 128.f, app.vh),
                          app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     } else if (app.hasTab() && !app.tab().path.empty() && app.vw > 520.f) {
         app.rt->DrawText(app.tab().path.c_str(), (UINT32)app.tab().path.size(), app.fmtStatusMid.get(),
-                         rect(leftMax + 12.f, y, app.vw - 102.f, app.vh),
+                         rect(leftMax + 12.f, y, app.vw - 128.f, app.vh),
                          app.brFaint.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
+    translateDrawStatusPill(app);
+
     const wchar_t* enc = (app.hasTab() && app.tab().utf8Bom) ? L"UTF-8 BOM" : L"UTF-8";
     app.rt->DrawText(enc, (UINT32)wcslen(enc), app.fmtStatusRight.get(),
-                     rect(app.vw - 96.f, y, app.vw - 14.f, app.vh),
+                     rect(app.vw - 72.f, y, app.vw - 14.f, app.vh),
                      app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 

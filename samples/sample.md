@@ -1,42 +1,48 @@
-# MdReader
+# The 10-100x more ambitious version of your goals
 
-一个轻量的 Windows Markdown 编辑器。把文件拖进窗口即可打开。点进预览里的段落，就能直接编辑 Markdown。也可以按 Ctrl+E 切换源码模式。
+> 作者：Addy Osmani · [原文链接](https://x.com/addyosmani/status/2128026328871952420)
 
-## 行内样式
+![Blade Runner 2049](sample.assets/bladerunner.jpg)
 
-- **粗体**、*斜体*、~~删除线~~、行内代码
-- [网页链接](https://example.com)和[本文的使用提示](#使用提示)
-- [同目录的 Markdown 文件](test.md)
+The 10-100x more ambitious version of your goals may be more achievable with today's models than you think. You may be holding yourself back. That's because you need to overcome not just your own but also the model's estimate of its capabilities.
 
-### 列表
+## The engine and the motor
 
-1. 打开 Markdown 文件
-2. 点击要修改的段落
+Starting around 1900, US factories began swapping steam engines for electric motors. But many kept the old layout which was line shafts and belts running through the building and multiple floors to keep every machine close to a shaft. Productivity didn't change much!
 
-- 无序列表
-  - 嵌套列表
-- [x] 已完成事项
-- [ ] 待办事项
+> If you put a new motor in the same building as the old engine, you get the same old results.
 
-> 这是引用。预览模式会保留换行和空行。
+- **粗体**、*斜体*、~~删除线~~ 与 `inline code`
+- 选中英文单词按 **`Alt + 划词 / 双击`** 或 **`Ctrl+Shift+T`** 即可呼出有道翻译并自动发音
+- [快速跳转到代码高亮示例](#c-程序结构示例)
 
-```cpp
-// 代码块支持语法高亮
-int main() {
-    return 0;
+## C# 程序结构示例
+
+```csharp
+using System;  // 1. 引用命名空间
+
+namespace HelloWorldApplication  // 2. 命名空间
+{
+    class HelloWorld  // 3. 类定义
+    {
+        static void Main(string[] args)  // 4. 程序入口
+        {
+            Console.WriteLine("HelloWorld");
+            Console.ReadKey();
+        }
+    }
 }
 ```
 
-| 操作 | 快捷键 |
-| --- | --- |
-| 保存 | Ctrl+S |
-| 查找 | Ctrl+F |
-| 打开大纲 | Ctrl+J |
+## 常用能力一览
 
-![本地图片示例](demo.png)
+| 功能 | 操作方式 | 说明 |
+| --- | --- | --- |
+| 行内编辑 | 点击段落 | 无框就地编辑，`Esc` 恢复排版 |
+| 源码模式 | `Ctrl+E` | 等宽自动换行、行号与大纲联动 |
+| 划词翻译 | `Alt + 划词` | 有道词典音标、自动发音与长句翻译 |
+| 大纲导航 | `Ctrl+J` | 可拖拽调节宽度，随滚动高亮 |
 
----
-
-## 使用提示
-
-按 Ctrl+J 可在大纲中跳转。文件在外部保存后，打开的标签页会自动刷新。重新启动时会恢复上次查看的文件和位置。
+- [x] 支持本地图片与网络图片异步解码（含 WebP）
+- [x] 支持代码块彩色语法高亮与主题记忆
+- [ ] 在此继续记录你的下一篇阅读笔记

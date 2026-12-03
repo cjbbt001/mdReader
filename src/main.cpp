@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <imm.h>
+#include <mmsystem.h>
 #include <sstream>
 
 namespace {
@@ -538,7 +539,53 @@ void handleChrome(App& app, ChromeAction a, int index) {
     }
 }
 
+bool selectWordAtCaret(App& app) {
+    if (!app.hasTab()) return false;
+    Tab& t = app.tab();
+    if (t.mode == Mode::Preview && t.editFirst < 0) return false;
+    Editor& ed = t.ed;
+    if (ed.caret.line < 0 || ed.caret.line >= ed.lineCount()) return false;
+    const std::wstring& line = ed.line(ed.caret.line);
+    if (line.empty()) return false;
+
+    int col = std::clamp(ed.caret.col, 0, (int)line.size());
+    auto isAsciiWord = [](wchar_t c) {
+        return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+               (c >= L'0' && c <= L'9') || c == L'\'' || c == L'-';
+    };
+    auto isCjk = [](wchar_t c) { return c >= 0x4E00 && c <= 0x9FFF; };
+
+    int idx = col;
+    if (idx >= (int)line.size() || (!isAsciiWord(line[(size_t)idx]) && !isCjk(line[(size_t)idx]))) {
+        if (idx > 0 && (isAsciiWord(line[(size_t)idx - 1]) || isCjk(line[(size_t)idx - 1])))
+            --idx;
+        else
+            return false;
+    }
+
+    int a = idx, b = idx + 1;
+    if (isAsciiWord(line[(size_t)idx])) {
+        while (a > 0 && isAsciiWord(line[(size_t)a - 1])) --a;
+        while (b < (int)line.size() && isAsciiWord(line[(size_t)b])) ++b;
+        while (a < b && (line[(size_t)a] == L'-' || line[(size_t)a] == L'\'')) ++a;
+        while (b > a && (line[(size_t)b - 1] == L'-' || line[(size_t)b - 1] == L'\'')) --b;
+    } else if (isCjk(line[(size_t)idx])) {
+        while (a > 0 && isCjk(line[(size_t)a - 1]) && (b - a) < 8) --a;
+        while (b < (int)line.size() && isCjk(line[(size_t)b]) && (b - a) < 8) ++b;
+    }
+    if (b <= a) return false;
+    ed.anchor = {ed.caret.line, a};
+    ed.caret = {ed.caret.line, b};
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+    return true;
+}
+
 void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift) {
+    if (vk == VK_ESCAPE && translateHasOverlay(app)) {
+        translateDismissAll(app);
+        return;
+    }
+
     if (app.findOpen) {
         if (ctrl && vk == 'S') { saveTab(app); return; }
         if (vk == VK_ESCAPE) { findClose(app); return; }
@@ -550,6 +597,13 @@ void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift) {
     if (vk == VK_F3) { findNext(app, shift ? -1 : 1); return; }
 
     if (ctrl) {
+        if (shift && vk == 'T') {
+            if (app.translate.enabled && app.hasTab()) {
+                if (!app.tab().ed.hasSelection()) selectWordAtCaret(app);
+                translateTriggerSelection(app);
+            }
+            return;
+        }
         switch (vk) {
         case 'N': newTab(app, L"", L""); return;
         case 'O': handleChrome(app, ChromeAction::Open, -1); return;
@@ -632,6 +686,7 @@ bool openPath(App& app, const std::wstring& path) { return openDocument(app, pat
 
 void selectTab(App& app, int index) {
     if (index < 0 || index >= (int)app.tabs.size()) return;
+    translateDismissAll(app);
     if (app.hasTab() && app.active != index) finishPreviewEdit(app);
     app.active = index;
     if (!app.tab().path.empty()) app.lastFile = app.tab().path;
@@ -647,6 +702,7 @@ void selectTab(App& app, int index) {
 
 void closeTab(App& app, int index) {
     if (index < 0 || index >= (int)app.tabs.size() || !confirmClose(app, index)) return;
+    translateDismissAll(app);
     if (app.active == index) finishPreviewEdit(app);
     rememberReadingPosition(app, app.tabs[(size_t)index]);
     cleanupDraftImgDir(app.tabs[(size_t)index]);
@@ -662,6 +718,7 @@ void closeTab(App& app, int index) {
 
 void switchMode(App& app, Mode mode) {
     if (!app.hasTab() || app.tab().mode == mode) return;
+    translateDismissAll(app);
     Tab& t = app.tab();
     if (mode == Mode::Preview) {
         imageRetryFailed();
@@ -749,6 +806,7 @@ bool saveTabAs(App& app) {
 
 void edInsertText(App& app, const std::wstring& s) {
     if (!app.hasTab() || s.empty()) return;
+    translateDismiss(app);
     prepareEditor(app);
     Tab& tab = app.tab();
     tab.ed.snapshot(GetTickCount64());
@@ -1074,6 +1132,8 @@ void loadState(App& app) {
                 app.outlineW = std::clamp(w, App::kOutlineMinW, App::kOutlineMaxW);
         } else if (line.rfind("toolbar=", 0) == 0) {
             app.showToolbar = line.size() > 8 && line[8] == '1';
+        } else if (line.rfind("translate=", 0) == 0) {
+            app.translate.enabled = line.size() > 10 && line[10] == '1';
         } else if (line.rfind("theme=", 0) == 0 && app.forceTheme == 0) {
             if (line.compare(6, 4, "dark") == 0) { app.themeDark = true; app.forceTheme = 1; }
             else if (line.compare(6, 5, "light") == 0) { app.themeDark = false; app.forceTheme = 2; }
@@ -1104,6 +1164,7 @@ void saveState(App& app) {
     f << "outline=" << (app.showOutline ? 1 : 0) << "\n";
     f << "outlineW=" << (int)std::round(app.outlineW) << "\n";
     f << "toolbar=" << (app.showToolbar ? 1 : 0) << "\n";
+    f << "translate=" << (app.translate.enabled ? 1 : 0) << "\n";
     f << "theme=" << (app.themeDark ? "dark" : "light") << "\n";
     f << "last=" << std::quoted(app.lastFile) << '\n';
     for (const auto& pos : app.readingPositions)
@@ -1206,14 +1267,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_SIZE:
+        translateDismiss(*app);
         app->maximized = IsZoomed(h) != 0;
         app->dpi = (float)dpiOf(h);
         updateViewport(*app);
-        if (app->rt) {
+        if (app->hwndRt) {
             RECT rc = {};
             GetClientRect(h, &rc);
-            app->rt->SetDpi(app->dpi, app->dpi);
-            app->rt->Resize({(UINT)rc.right, (UINT)rc.bottom});
+            app->hwndRt->SetDpi(app->dpi, app->dpi);
+            app->hwndRt->Resize({(UINT)rc.right, (UINT)rc.bottom});
             if (app->hasTab()) {
                 if (app->tab().mode == Mode::Preview) reflowAnchor(*app);
                 else srcSyncLayout(*app);
@@ -1290,6 +1352,39 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(h, nullptr, FALSE);
         return 0;
 
+    case WM_APP_TRANSLATE:
+        translatePoll(*app);
+        return 0;
+
+    case MM_MCINOTIFY:
+        if (wp == MCI_NOTIFY_SUCCESSFUL || wp == MCI_NOTIFY_FAILURE)
+            translateOnAudioNotify(*app);
+        return 0;
+
+    case WM_SYSCOMMAND:
+        if ((wp & 0xFFF0) == SC_KEYMENU && app->translate.suppressAltMenu) {
+            app->translate.suppressAltMenu = false;
+            return 0;
+        }
+        break;
+
+    case WM_LBUTTONDBLCLK: {
+        float x = dipX(*app, GET_X_LPARAM(lp));
+        float y = dipY(*app, GET_Y_LPARAM(lp));
+        if (translateMouseDown(*app, x, y)) return 0;
+        if (y < app->cardTop() || y > app->cardBottom() || !app->hasTab()) return 0;
+        if (app->showOutline && x >= app->outlineCardRect().left) return 0;
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        edMouseDown(*app, x, y, false);
+        app->selecting = false;
+        ReleaseCapture();
+        if (selectWordAtCaret(*app) && alt && app->translate.enabled) {
+            app->translate.suppressAltMenu = true;
+            translateTriggerSelection(*app);
+        }
+        return 0;
+    }
+
     case WM_LBUTTONDOWN: {
         float x = dipX(*app, GET_X_LPARAM(lp));
         float y = dipY(*app, GET_Y_LPARAM(lp));
@@ -1299,6 +1394,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (hitRect(captionMinRect(*app), x, y)) { ShowWindow(h, SW_MINIMIZE); return 0; }
+        if (translateMouseDown(*app, x, y)) return 0;
 
         ChromeHit hit = chromeHitTest(*app, x, y);
         if (hit.action != ChromeAction::None) {
@@ -1345,16 +1441,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         const bool extend = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        if (app->tab().mode == Mode::Preview) {
-            if (!extend && ctrl) {
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        app->translate.altSelectArmed = alt;
+        if (!alt) {
+            if (app->tab().mode == Mode::Preview) {
+                if (!extend && ctrl) {
+                    std::wstring target;
+                    if (previewEditLinkAt(*app, x, y, &target)) { openLinkTarget(*app, std::move(target)); return 0; }
+                }
+                int link = previewLinkAt(*app, x, y);
+                if (link >= 0 && !extend && !ctrl) { openPreviewLink(*app, link); return 0; }
+            } else if (ctrl && !extend) {
                 std::wstring target;
-                if (previewEditLinkAt(*app, x, y, &target)) { openLinkTarget(*app, std::move(target)); return 0; }
+                if (srcLinkAt(*app, x, y, &target)) { openLinkTarget(*app, std::move(target)); return 0; }
             }
-            int link = previewLinkAt(*app, x, y);
-            if (link >= 0 && !extend && !ctrl) { openPreviewLink(*app, link); return 0; }
-        } else if (ctrl && !extend) {
-            std::wstring target;
-            if (srcLinkAt(*app, x, y, &target)) { openLinkTarget(*app, std::move(target)); return 0; }
         }
         edMouseDown(*app, x, y, extend);
         positionIme(*app);
@@ -1371,6 +1471,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_SIZEWE));
                 return TRUE;
             }
+            if (translateHoverInteractive(*app, x, y)) {
+                SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_HAND));
+                return TRUE;
+            }
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if ((!ctrl && previewLinkAt(*app, x, y) >= 0) ||
                 (ctrl && (previewEditLinkAt(*app, x, y) || srcLinkAt(*app, x, y)))) {
@@ -1382,9 +1486,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_CAPTURECHANGED:
         app->dragThumb = app->selecting = app->dragOutline = false;
+        app->translate.altSelectArmed = false;
         return 0;
 
     case WM_KILLFOCUS:
+        translateDismissAll(*app);
         if (app->hasTab()) {
             app->composing = false;
             app->pendingSurrogate = 0;
@@ -1393,13 +1499,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
 
-    case WM_LBUTTONUP:
+    case WM_LBUTTONUP: {
+        const bool wasSelecting = app->selecting;
+        const bool altTriggered = app->translate.altSelectArmed || ((GetKeyState(VK_MENU) & 0x8000) != 0);
+        app->translate.altSelectArmed = false;
         if (app->dragThumb || app->selecting || app->dragOutline) {
             app->dragThumb = app->selecting = app->dragOutline = false;
             ReleaseCapture();
+            if (wasSelecting && app->translate.enabled && altTriggered &&
+                app->hasTab() && app->tab().ed.hasSelection()) {
+                app->translate.suppressAltMenu = true;
+                translateTriggerSelection(*app);
+            }
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
+    }
 
     case WM_MOUSEMOVE: {
         float x = dipX(*app, GET_X_LPARAM(lp));
@@ -1416,6 +1531,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (app->dragThumb) { scrollToThumb(*app, y - app->dragGrab); return 0; }
         if (app->selecting) { edMouseDrag(*app, x, y); return 0; }
+        translateMouseMove(*app, x, y);
 
         int nc = 0;
         if (hitRect(captionMinRect(*app), x, y)) nc = 1;
@@ -1457,6 +1573,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_MOUSEWHEEL:
+        translateDismissAll(*app);
         if (app->hasTab()) {
             POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(h, &pt);
@@ -1589,6 +1706,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_DESTROY:
+        translateShutdown(*app);
         PostQuitMessage(0);
         return 0;
     }
@@ -1636,7 +1754,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));

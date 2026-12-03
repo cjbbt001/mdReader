@@ -159,6 +159,53 @@ bool srcCaretPoint(App& app, float& x, float& y, float& height) {
     return true;
 }
 
+bool srcSelectionRect(App& app, D2D1_RECT_F& out) {
+    if (!app.hasTab() || !app.tab().ed.hasSelection()) return false;
+    srcSyncLayout(app);
+    Tab& tab = app.tab();
+    Editor& ed = tab.ed;
+    Pos a, b;
+    ed.selRange(&a, &b);
+    a.line = std::clamp(a.line, 0, ed.lineCount() - 1);
+    b.line = std::clamp(b.line, 0, ed.lineCount() - 1);
+
+    const float originX = srcTextLeft(app);
+    const float baseY = app.contentTop() + srcTopPad(app) - tab.srcScrollY;
+    bool found = false;
+    D2D1_RECT_F bounds = {};
+    const int lastLine = std::min(b.line, a.line + 6);
+    for (int ln = a.line; ln <= lastLine; ++ln) {
+        const std::wstring& line = ed.line(ln);
+        int c0 = (ln == a.line) ? std::clamp(a.col, 0, (int)line.size()) : 0;
+        int c1 = (ln == b.line) ? std::clamp(b.col, 0, (int)line.size()) : (int)line.size();
+        if (c1 <= c0) continue;
+        ComPtr<IDWriteTextLayout> temp;
+        IDWriteTextLayout* tl = layoutForLine(app, ln, temp);
+        if (!tl) continue;
+        float lineTop = baseY + tab.src.lineY[(size_t)ln];
+        UINT32 count = 0;
+        tl->HitTestTextRange((UINT32)c0, (UINT32)(c1 - c0), originX, lineTop, nullptr, 0, &count);
+        if (!count) continue;
+        std::vector<DWRITE_HIT_TEST_METRICS> hits(count);
+        if (FAILED(tl->HitTestTextRange((UINT32)c0, (UINT32)(c1 - c0), originX, lineTop,
+                                        hits.data(), count, &count)))
+            continue;
+        for (const auto& h : hits) {
+            D2D1_RECT_F r = rect(h.left, h.top, h.left + h.width, h.top + h.height);
+            if (!found) { bounds = r; found = true; }
+            else {
+                bounds.left = std::min(bounds.left, r.left);
+                bounds.top = std::min(bounds.top, r.top);
+                bounds.right = std::max(bounds.right, r.right);
+                bounds.bottom = std::max(bounds.bottom, r.bottom);
+            }
+        }
+    }
+    if (!found) return false;
+    out = bounds;
+    return true;
+}
+
 void edEnsureCaretVisible(App& app) {
     if (!app.hasTab()) return;
     srcSyncLayout(app);
