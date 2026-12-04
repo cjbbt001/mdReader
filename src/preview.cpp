@@ -143,7 +143,121 @@ std::wstring headingSlug(const std::wstring& text) {
     return slug;
 }
 
+bool isFencedCloseLine(const std::wstring& line) {
+    size_t i = 0;
+    while (i < line.size() && (line[i] == L' ' || line[i] == L'\t')) ++i;
+    if (i + 3 > line.size()) return false;
+    wchar_t ch = line[i];
+    if (ch != L'`' && ch != L'~') return false;
+    size_t cnt = 0;
+    while (i < line.size() && line[i] == ch) { ++cnt; ++i; }
+    if (cnt < 3) return false;
+    while (i < line.size() && (line[i] == L' ' || line[i] == L'\t')) ++i;
+    return i == line.size();
+}
+
+Pos hitRunsToSourcePos(const Tab& tab, const Block& block, size_t offset) {
+    Pos pos{block.firstLine, 0};
+    for (const auto& run : block.runs) {
+        for (wchar_t ch : run.text) {
+            bool found = false;
+            for (int line = pos.line; line <= block.lastLine; ++line) {
+                size_t at = tab.ed.line(line).find(ch, line == pos.line ? pos.col : 0);
+                if (at == std::wstring::npos) continue;
+                pos = {line, (int)at};
+                found = true;
+                break;
+            }
+            if (offset == 0) return pos;
+            --offset;
+            if (found) ++pos.col;
+        }
+    }
+    int last = std::clamp(block.lastLine, 0, tab.ed.lineCount() - 1);
+    return {last, (int)tab.ed.line(last).size()};
+}
+
+Pos hitCodeToSourcePos(const Tab& tab, const Block& block, const Item& item, float x, float localY) {
+    int firstCodeLine = block.firstLine + (block.fenced ? 1 : 0);
+    firstCodeLine = std::clamp(firstCodeLine, 0, tab.ed.lineCount() - 1);
+    int lastCodeLine = std::clamp(block.lastLine, firstCodeLine, tab.ed.lineCount() - 1);
+    if (block.fenced && lastCodeLine > firstCodeLine && isFencedCloseLine(tab.ed.line(lastCodeLine)))
+        --lastCodeLine;
+    if (!item.tl) return {firstCodeLine, 0};
+
+    std::wstring code = block.code;
+    if (!code.empty() && code.back() == L'\n') code.pop_back();
+    DWRITE_HIT_TEST_METRICS hit = {};
+    BOOL trailing = FALSE, inside = FALSE;
+    if (FAILED(item.tl->HitTestPoint(std::max(0.f, x - (item.x + 14.f)),
+                                     std::clamp(localY - (item.y + item.codePadY), 0.f,
+                                                std::max(0.f, item.h - item.codePadY * 2.f - 0.5f)),
+                                     &trailing, &inside, &hit))) {
+        return {firstCodeLine, 0};
+    }
+    size_t offset = std::min(code.size(), (size_t)(hit.textPosition + (trailing ? hit.length : 0)));
+    int lineDelta = 0, col = 0;
+    for (size_t i = 0; i < offset; ++i) {
+        if (code[i] == L'\n') { ++lineDelta; col = 0; }
+        else ++col;
+    }
+    int ln = std::clamp(firstCodeLine + lineDelta, firstCodeLine, lastCodeLine);
+    col = std::clamp(col, 0, (int)tab.ed.line(ln).size());
+    return {ln, col};
+}
+
 }  // namespace
+
+float itemHScrollOffset(const Tab& tab, const Item& it) {
+    if (it.tableW <= it.w + 1.f) return 0.f;
+    auto found = tab.hScroll.find(it.blockIndex);
+    if (found == tab.hScroll.end()) return 0.f;
+    return std::clamp(found->second, 0.f, std::max(0.f, it.tableW - it.w));
+}
+
+bool previewHitHScrollBar(App& app, float x, float y, int& blockOut, float& thumbXOut,
+                          float& thumbWOut, float& trackXOut, float& trackWOut,
+                          float& maxScrollOut) {
+    if (!app.hasTab() || app.tab().mode != Mode::Preview) return false;
+    const Tab& tab = app.tab();
+    const float localY = y - app.contentTop() + tab.scrollY;
+    const Item* item = itemAt(app, localY);
+    if (!item || item->scrollBarH <= 0.f || item->tableW <= item->w + 1.f) return false;
+    const float barTop = item->y + item->h - item->scrollBarH;
+    if (localY < barTop - 2.f || localY > item->y + item->h + 2.f) return false;
+    if (x < item->x || x > item->x + item->w) return false;
+
+    const float trackX = item->x + 8.f;
+    const float trackW = std::max(24.f, item->w - 16.f);
+    const float maxScroll = std::max(1.f, item->tableW - item->w);
+    const float thumbW = std::min(trackW, std::max(36.f, trackW * (item->w / item->tableW)));
+    const float sx = itemHScrollOffset(tab, *item);
+    const float thumbX = trackX + (trackW - thumbW) * (sx / maxScroll);
+
+    blockOut = item->blockIndex;
+    thumbXOut = thumbX;
+    thumbWOut = thumbW;
+    trackXOut = trackX;
+    trackWOut = trackW;
+    maxScrollOut = maxScroll;
+    return true;
+}
+
+bool previewScrollItemHorizAt(App& app, float x, float y, float dx) {
+    if (!app.hasTab() || app.tab().mode != Mode::Preview) return false;
+    Tab& tab = app.tab();
+    const float localY = y - app.contentTop() + tab.scrollY;
+    const Item* item = itemAt(app, localY);
+    if (!item || item->tableW <= item->w + 1.f) return false;
+    if (x < item->x || x > item->x + item->w) return false;
+    float cur = itemHScrollOffset(tab, *item);
+    float maxScroll = std::max(0.f, item->tableW - item->w);
+    float next = std::clamp(cur + dx, 0.f, maxScroll);
+    if (next == cur) return true;
+    tab.hScroll[item->blockIndex] = next;
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+    return true;
+}
 
 int blockForLine(const Doc& doc, int line) {
     auto it = std::lower_bound(doc.blocks.begin(), doc.blocks.end(), line,
@@ -164,15 +278,24 @@ void syncEditorToPreview(App& app) {
     anchorLine(app, line, -10.f);
 }
 
-void finishPreviewEdit(App& app) {
+void exitPreviewInlineEdit(App& app) {
     Tab& tab = app.tab();
     if (tab.editFirst < 0) return;
+    app.composing = false;
+    app.imeComp.clear();
+    app.imeCompCursor = 0;
     clearPreviewLayout(app);
     tab.editFirst = tab.editLast = -1;
     tab.revealEditor = false;
-    tab.ed.moveTo(tab.ed.caret, false);
     if (tab.previewStale) refreshDoc(app);
     ensureLayoutForView(app);
+}
+
+void finishPreviewEdit(App& app) {
+    Tab& tab = app.tab();
+    if (tab.editFirst < 0) return;
+    exitPreviewInlineEdit(app);
+    tab.ed.moveTo(tab.ed.caret, false);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
@@ -213,7 +336,11 @@ bool previewCaretPoint(App& app, float& x, float& y, float& height) {
     const PreviewEdit& edit = tab.lay.edit;
     if (edit.block < 0) return false;
     UINT32 offset = (UINT32)editOffset(tab, tab.ed.caret);
-    const bool prefix = offset < edit.prefixLength && edit.prefix;
+    const bool prefix = offset < edit.prefixLength && edit.prefix && edit.compLen == 0;
+    if (!prefix && edit.compLen > 0 && !app.imeComp.empty()) {
+        offset = std::max(offset, edit.prefixLength) +
+                 (UINT32)std::clamp(app.imeCompCursor, 0, (int)app.imeComp.size());
+    }
     const auto& layout = prefix ? edit.prefix : edit.text;
     DWRITE_HIT_TEST_METRICS hit = {};
     x = y = 0.f;
@@ -229,43 +356,67 @@ bool previewCaretPoint(App& app, float& x, float& y, float& height) {
 bool previewSelectionRect(App& app, D2D1_RECT_F& out) {
     if (!app.hasTab()) return false;
     const Tab& tab = app.tab();
-    const PreviewEdit& edit = tab.lay.edit;
-    if (edit.block < 0 || !tab.ed.hasSelection()) return false;
+    if (!tab.ed.hasSelection()) return false;
 
     Pos start, end;
     tab.ed.selRange(&start, &end);
-    const UINT32 first = (UINT32)editOffset(tab, start);
-    const UINT32 last = (UINT32)editOffset(tab, end);
-    if (last <= first) return false;
 
+    const PreviewEdit& edit = tab.lay.edit;
+    if (edit.block >= 0) {
+        const UINT32 first = (UINT32)editOffset(tab, start);
+        const UINT32 last = (UINT32)editOffset(tab, end);
+        if (last <= first) return false;
+
+        bool found = false;
+        D2D1_RECT_F bounds = {};
+        const float yShift = app.contentTop() - tab.scrollY;
+        auto collect = [&](IDWriteTextLayout* layout, float x, UINT32 offset, UINT32 limit) {
+            if (!layout) return;
+            const UINT32 from = std::max(first, offset);
+            const UINT32 to = std::min(last, limit);
+            if (to <= from) return;
+            UINT32 count = 0;
+            layout->HitTestTextRange(from - offset, to - from, x, edit.y + yShift, nullptr, 0, &count);
+            if (!count) return;
+            std::vector<DWRITE_HIT_TEST_METRICS> hits(count);
+            if (FAILED(layout->HitTestTextRange(from - offset, to - from, x, edit.y + yShift,
+                                                hits.data(), count, &count)))
+                return;
+            for (const auto& h : hits) {
+                D2D1_RECT_F r = rect(h.left, h.top, h.left + h.width, h.top + h.height);
+                if (!found) { bounds = r; found = true; }
+                else {
+                    bounds.left = std::min(bounds.left, r.left);
+                    bounds.top = std::min(bounds.top, r.top);
+                    bounds.right = std::max(bounds.right, r.right);
+                    bounds.bottom = std::max(bounds.bottom, r.bottom);
+                }
+            }
+        };
+        collect(edit.prefix.get(), edit.prefixX, 0, edit.prefixLength);
+        collect(edit.text.get(), edit.x, edit.prefixLength, UINT32_MAX);
+        if (!found) return false;
+        out = bounds;
+        return true;
+    }
+
+    const float yShift = app.contentTop() - tab.scrollY;
     bool found = false;
     D2D1_RECT_F bounds = {};
-    const float yShift = app.contentTop() - tab.scrollY;
-    auto collect = [&](IDWriteTextLayout* layout, float x, UINT32 offset, UINT32 limit) {
-        if (!layout) return;
-        const UINT32 from = std::max(first, offset);
-        const UINT32 to = std::min(last, limit);
-        if (to <= from) return;
-        UINT32 count = 0;
-        layout->HitTestTextRange(from - offset, to - from, x, edit.y + yShift, nullptr, 0, &count);
-        if (!count) return;
-        std::vector<DWRITE_HIT_TEST_METRICS> hits(count);
-        if (FAILED(layout->HitTestTextRange(from - offset, to - from, x, edit.y + yShift,
-                                            hits.data(), count, &count)))
-            return;
-        for (const auto& h : hits) {
-            D2D1_RECT_F r = rect(h.left, h.top, h.left + h.width, h.top + h.height);
-            if (!found) { bounds = r; found = true; }
-            else {
-                bounds.left = std::min(bounds.left, r.left);
-                bounds.top = std::min(bounds.top, r.top);
-                bounds.right = std::max(bounds.right, r.right);
-                bounds.bottom = std::max(bounds.bottom, r.bottom);
-            }
+    for (const auto& it : tab.lay.items) {
+        if (it.y + it.h < tab.scrollY || it.y > tab.scrollY + app.viewH()) continue;
+        if (it.blockIndex < 0 || it.blockIndex >= (int)tab.doc.blocks.size()) continue;
+        const Block& b = tab.doc.blocks[(size_t)it.blockIndex];
+        if (b.lastLine < start.line || b.firstLine > end.line) continue;
+        D2D1_RECT_F r = rect(it.x, it.y + yShift, it.x + it.w, it.y + it.h + yShift);
+        if (!found) { bounds = r; found = true; }
+        else {
+            bounds.left = std::min(bounds.left, r.left);
+            bounds.top = std::min(bounds.top, r.top);
+            bounds.right = std::max(bounds.right, r.right);
+            bounds.bottom = std::max(bounds.bottom, r.bottom);
         }
-    };
-    collect(edit.prefix.get(), edit.prefixX, 0, edit.prefixLength);
-    collect(edit.text.get(), edit.x, edit.prefixLength, UINT32_MAX);
+    }
     if (!found) return false;
     out = bounds;
     return true;
@@ -370,9 +521,133 @@ bool previewHitEditor(App& app, float x, float y, Pos& pos) {
     return true;
 }
 
+bool previewHitPoint(App& app, float x, float y, Pos& pos) {
+    if (!app.hasTab()) return false;
+    const Tab& tab = app.tab();
+    if (tab.lay.edit.block >= 0 && previewHitEditor(app, x, y, pos)) return true;
+    const auto& items = tab.lay.items;
+    if (items.empty()) { pos = {0, 0}; return true; }
+
+    const float localY = y - app.contentTop() + tab.scrollY;
+    auto it = std::lower_bound(items.begin(), items.end(), localY,
+                               [](const Item& item, float target) { return item.y + item.h <= target; });
+    const Item* item = nullptr;
+    bool aboveFirst = false, belowLast = false, inGap = false;
+    if (it == items.end()) {
+        item = &items.back();
+        belowLast = localY > item->y + item->h;
+    } else if (it->y <= localY) {
+        item = &*it;
+    } else if (it == items.begin()) {
+        item = &items.front();
+        aboveFirst = true;
+    } else {
+        const Item* prev = &*std::prev(it);
+        const Item* next = &*it;
+        if (localY - (prev->y + prev->h) <= next->y - localY) {
+            item = prev;
+            belowLast = true;
+        } else {
+            item = next;
+            aboveFirst = true;
+        }
+        inGap = true;
+    }
+    if (!item || item->blockIndex < 0 || item->blockIndex >= (int)tab.doc.blocks.size()) {
+        pos = {0, 0};
+        return true;
+    }
+    const Block& block = tab.doc.blocks[(size_t)item->blockIndex];
+    if (aboveFirst && !inGap) { pos = {0, 0}; return true; }
+    if (aboveFirst) { pos = {std::clamp(block.firstLine, 0, tab.ed.lineCount() - 1), 0}; return true; }
+    if (belowLast) {
+        int last = std::clamp(block.lastLine, 0, tab.ed.lineCount() - 1);
+        pos = {last, (int)tab.ed.line(last).size()};
+        return true;
+    }
+
+    if (item->kind == BKind::Code) {
+        pos = hitCodeToSourcePos(tab, block, *item, x, localY);
+        return true;
+    }
+    if (item->kind == BKind::Table && item->rows > 0 && item->cols > 0) {
+        const float sx = itemHScrollOffset(tab, *item);
+        const float tx = x + sx;
+        int r = 0;
+        for (int i = 0; i < item->rows; ++i) {
+            r = i;
+            if (localY < item->rowY[i] + item->rowH[i]) break;
+        }
+        int srcLine = r == 0 ? block.firstLine : std::min(block.lastLine, block.firstLine + r + 1);
+        srcLine = std::clamp(srcLine, 0, tab.ed.lineCount() - 1);
+        int col = (x > item->x + item->w * 0.5f) ? (int)tab.ed.line(srcLine).size() : 0;
+        if (x >= item->x && x <= item->x + item->w) {
+            for (int c = 0; c < item->cols; ++c) {
+                if (tx >= item->colX[c] && tx < item->colX[c] + item->colW[c]) {
+                    col = (c > 0 && r < (int)block.cells.size() && c < (int)block.cells[r].size())
+                        ? 0 : col;
+                    if (r < (int)block.cells.size() && c < (int)block.cells[r].size()) {
+                        std::wstring cellText;
+                        for (const auto& run : block.cells[r][c]) cellText += run.text;
+                        if (!cellText.empty()) {
+                            size_t at = tab.ed.line(srcLine).find(cellText);
+                            if (at != std::wstring::npos) {
+                                col = (int)at;
+                                if (auto* tl = item->cells[(size_t)r * item->cols + c].get()) {
+                                    DWRITE_HIT_TEST_METRICS hit = {};
+                                    BOOL tr = FALSE, in = FALSE;
+                                    if (SUCCEEDED(tl->HitTestPoint(tx - item->colX[c] - 10.f,
+                                                                   localY - item->rowY[r] - 10.f,
+                                                                   &tr, &in, &hit))) {
+                                        col = std::min((int)tab.ed.line(srcLine).size(),
+                                                       (int)at + (int)(hit.textPosition + (tr ? hit.length : 0)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        pos = {srcLine, col};
+        return true;
+    }
+    if (item->tl) {
+        DWRITE_HIT_TEST_METRICS hit = {};
+        BOOL trailing = FALSE, inside = FALSE;
+        if (SUCCEEDED(item->tl->HitTestPoint(x - item->x, localY - item->y, &trailing, &inside, &hit))) {
+            pos = hitRunsToSourcePos(tab, block, hit.textPosition + (trailing ? hit.length : 0));
+            return true;
+        }
+    }
+    int first = std::clamp(block.firstLine, 0, tab.ed.lineCount() - 1);
+    int last = std::clamp(block.lastLine, 0, tab.ed.lineCount() - 1);
+    if (x < item->x + item->w * 0.5f) pos = {first, 0};
+    else pos = {last, (int)tab.ed.line(last).size()};
+    return true;
+}
+
 bool previewMouseDown(App& app, float x, float y, bool extend) {
     Tab& tab = app.tab();
     Pos pos;
+    if (extend && (tab.ed.hasSelection() || tab.editFirst >= 0)) {
+        if (previewHitPoint(app, x, y, pos)) {
+            int anchorBlock = blockForLine(tab.doc, tab.ed.anchor.line);
+            int targetBlock = blockForLine(tab.doc, pos.line);
+            if (tab.editFirst >= 0 && anchorBlock == targetBlock &&
+                pos.line >= tab.editFirst && pos.line <= tab.editLast) {
+                tab.ed.moveTo(pos, true);
+                app.caretOn = true;
+                InvalidateRect(app.hwnd, nullptr, FALSE);
+                return true;
+            }
+            exitPreviewInlineEdit(app);
+            tab.ed.moveTo(pos, true);
+            InvalidateRect(app.hwnd, nullptr, FALSE);
+            return true;
+        }
+    }
     if (previewHitEditor(app, x, y, pos)) {
         tab.ed.moveTo(pos, extend);
         app.caretOn = true;
@@ -390,13 +665,13 @@ bool previewMouseDown(App& app, float x, float y, bool extend) {
             pos.col = (int)tab.ed.line(pos.line).size();
         } else {
             app.hoverLink.clear();
-    finishPreviewEdit(app);
+            finishPreviewEdit(app);
             return false;
         }
     } else {
         if (x < item->x - 24.f || x > item->x + item->w + 12.f) {
             app.hoverLink.clear();
-    finishPreviewEdit(app);
+            finishPreviewEdit(app);
             return false;
         }
         const Block& block = tab.doc.blocks[(size_t)item->blockIndex];
@@ -405,25 +680,14 @@ bool previewMouseDown(App& app, float x, float y, bool extend) {
         BOOL trailing = FALSE, inside = FALSE;
         if (item->tl && item->kind != BKind::Code &&
             SUCCEEDED(item->tl->HitTestPoint(x - item->x, localY - item->y, &trailing, &inside, &hit))) {
-            size_t offset = hit.textPosition + (trailing ? hit.length : 0);
-            for (const auto& run : block.runs) {
-                for (wchar_t ch : run.text) {
-                    bool found = false;
-                    for (int line = pos.line; line <= block.lastLine; ++line) {
-                        size_t at = tab.ed.line(line).find(ch, line == pos.line ? pos.col : 0);
-                        if (at == std::wstring::npos) continue;
-                        pos = {line, (int)at};
-                        found = true;
-                        break;
-                    }
-                    if (offset == 0) {
-                        focusPreviewEdit(app, pos, extend, false);
-                        return true;
-                    }
-                    --offset;
-                    if (found) ++pos.col;
-                }
-            }
+            pos = hitRunsToSourcePos(tab, block, hit.textPosition + (trailing ? hit.length : 0));
+            focusPreviewEdit(app, pos, extend, false);
+            return true;
+        }
+        if (item->kind == BKind::Code) {
+            pos = hitCodeToSourcePos(tab, block, *item, x, localY);
+            focusPreviewEdit(app, pos, extend, false);
+            return true;
         }
     }
     focusPreviewEdit(app, pos, extend, false);
@@ -448,12 +712,14 @@ int previewLinkAt(App& app, float x, float y) {
     if (!item || (tab.lay.edit.replacesBlock && tab.lay.edit.block == item->blockIndex)) return -1;
     const Block& block = tab.doc.blocks[(size_t)item->blockIndex];
     if (item->kind == BKind::Table) {
+        if (x < item->x || x >= item->x + item->w) return -1;
+        const float tx = x + itemHScrollOffset(tab, *item);
         for (int r = 0; r < item->rows; ++r) {
             if (localY < item->rowY[r] || localY >= item->rowY[r] + item->rowH[r]) continue;
             for (int c = 0; c < (int)block.cells[(size_t)r].size(); ++c) {
-                if (x >= item->colX[c] && x < item->colX[c] + item->colW[c])
+                if (tx >= item->colX[c] && tx < item->colX[c] + item->colW[c])
                     return linkAt(block.cells[r][c], item->cells[(size_t)r * item->cols + c].get(),
-                                  x - item->colX[c] - 10.f, localY - item->rowY[r] - 10.f);
+                                  tx - item->colX[c] - 10.f, localY - item->rowY[r] - 10.f);
             }
         }
         return -1;

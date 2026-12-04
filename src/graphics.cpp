@@ -1,5 +1,7 @@
 #include "app.h"
 #include "chrome.h"
+#include "diagram.h"
+#include "math.h"
 #include <algorithm>
 #include <cmath>
 
@@ -59,9 +61,122 @@ void drawFindMatch(App& app, int block, int cell, IDWriteTextLayout* layout, D2D
     }
 }
 
+bool sourceRangeToRunRange(const Tab& tab, const Block& block, Pos selA, Pos selB,
+                           UINT32& outStart, UINT32& outLen) {
+    if (block.lastLine < selA.line || block.firstLine > selB.line) return false;
+    UINT32 totalVis = 0;
+    for (const auto& r : block.runs) totalVis += (UINT32)r.text.size();
+    if (totalVis == 0) return false;
+
+    const int lastLine = std::clamp(block.lastLine, 0, tab.ed.lineCount() - 1);
+    const Pos blockStart{std::max(0, block.firstLine), 0};
+    const Pos blockEnd{lastLine, (int)tab.ed.line(lastLine).size()};
+    if (!(blockStart < selA) && !(selB < blockEnd)) {
+        outStart = 0;
+        outLen = totalVis;
+        return true;
+    }
+
+    Pos pos{std::max(0, block.firstLine), 0};
+    UINT32 visIdx = 0;
+    UINT32 firstVis = UINT32_MAX, lastVis = 0;
+    for (const auto& run : block.runs) {
+        for (wchar_t ch : run.text) {
+            bool found = false;
+            Pos charPos = pos;
+            for (int line = pos.line; line <= lastLine; ++line) {
+                size_t at = tab.ed.line(line).find(ch, line == pos.line ? pos.col : 0);
+                if (at == std::wstring::npos) continue;
+                charPos = {line, (int)at};
+                found = true;
+                break;
+            }
+            if (!(charPos < selA) && charPos < selB) {
+                if (firstVis == UINT32_MAX) firstVis = visIdx;
+                lastVis = visIdx + 1;
+            }
+            if (found) pos = {charPos.line, charPos.col + 1};
+            ++visIdx;
+        }
+    }
+    if (firstVis == UINT32_MAX || lastVis <= firstVis) return false;
+    outStart = firstVis;
+    outLen = lastVis - firstVis;
+    return true;
+}
+
+bool sourceRangeToCodeRange(const Tab& tab, const Block& block, Pos selA, Pos selB,
+                            UINT32& outStart, UINT32& outLen) {
+    if (block.lastLine < selA.line || block.firstLine > selB.line) return false;
+    std::wstring code = block.code;
+    if (!code.empty() && code.back() == L'\n') code.pop_back();
+    if (code.empty()) return false;
+
+    const int firstCodeLine = std::clamp(block.firstLine + (block.fenced ? 1 : 0), 0, tab.ed.lineCount() - 1);
+    UINT32 off = 0, firstOff = UINT32_MAX, lastOff = 0;
+    int curLine = firstCodeLine, curCol = 0;
+    for (size_t i = 0; i < code.size(); ++i) {
+        Pos p{curLine, curCol};
+        if (!(p < selA) && p < selB) {
+            if (firstOff == UINT32_MAX) firstOff = (UINT32)i;
+            lastOff = (UINT32)i + 1;
+        }
+        if (code[i] == L'\n') { ++curLine; curCol = 0; }
+        else ++curCol;
+    }
+    (void)off;
+    if (firstOff == UINT32_MAX || lastOff <= firstOff) return false;
+    outStart = firstOff;
+    outLen = lastOff - firstOff;
+    return true;
+}
+
+void drawTextLayoutSelection(App& app, IDWriteTextLayout* layout, D2D1_POINT_2F pt,
+                             UINT32 offset, UINT32 length) {
+    if (!layout || !length) return;
+    UINT32 count = 0;
+    layout->HitTestTextRange(offset, length, pt.x, pt.y, nullptr, 0, &count);
+    if (!count) return;
+    std::vector<DWRITE_HIT_TEST_METRICS> hits(count);
+    if (FAILED(layout->HitTestTextRange(offset, length, pt.x, pt.y, hits.data(), count, &count))) return;
+    for (const auto& h : hits) {
+        app.rt->FillRectangle(rect(h.left, h.top, h.left + h.width, h.top + h.height), app.brSel.get());
+    }
+}
+
+void drawItemSelection(App& app, const Item& it) {
+    if (!app.hasTab()) return;
+    const Tab& tab = app.tab();
+    if (tab.editFirst >= 0 || !tab.ed.hasSelection()) return;
+    if (it.blockIndex < 0 || it.blockIndex >= (int)tab.doc.blocks.size()) return;
+    const Block& block = tab.doc.blocks[(size_t)it.blockIndex];
+    Pos selA, selB;
+    tab.ed.selRange(&selA, &selB);
+    if (block.lastLine < selA.line || block.firstLine > selB.line) return;
+
+    if (it.kind == BKind::Code) {
+        UINT32 st = 0, len = 0;
+        if (sourceRangeToCodeRange(tab, block, selA, selB, st, len))
+            drawTextLayoutSelection(app, it.tl.get(), {it.x + 14.f, it.y + it.codePadY}, st, len);
+        return;
+    }
+    if (it.kind == BKind::Image || it.kind == BKind::Rule || it.kind == BKind::Math ||
+        it.kind == BKind::Diagram) {
+        app.rt->FillRoundedRectangle({rect(it.x, it.y, it.x + it.w, it.y + std::max(4.f, it.h)), 4.f, 4.f},
+                                     app.brSel.get());
+        return;
+    }
+    if (it.tl) {
+        UINT32 st = 0, len = 0;
+        if (sourceRangeToRunRange(tab, block, selA, selB, st, len))
+            drawTextLayoutSelection(app, it.tl.get(), {it.x, it.y}, st, len);
+    }
+}
+
 void drawText(App& app, const Item& it) {
     if (!it.tl) return;
     D2D1_POINT_2F pt = {it.x, it.y};
+    drawItemSelection(app, it);
     drawFindMatch(app, it.blockIndex, -1, it.tl.get(), pt);
     app.rt->DrawTextLayout(pt, it.tl.get(), app.brText.get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
 }
@@ -116,10 +231,28 @@ struct RoundedClip {
     }
 };
 
+void drawItemHScrollBar(App& app, const Item& it) {
+    if (it.scrollBarH <= 0.f || it.tableW <= it.w + 1.f || !app.hasTab()) return;
+    const float trackX = it.x + 8.f;
+    const float trackW = std::max(24.f, it.w - 16.f);
+    const float trackY = it.y + it.h - 8.f;
+    const float trackH = 5.f;
+    app.rt->FillRoundedRectangle({rect(trackX, trackY, trackX + trackW, trackY + trackH), 2.5f, 2.5f},
+                                 app.brSurface.get());
+    const float maxScroll = std::max(1.f, it.tableW - it.w);
+    const float thumbW = std::min(trackW, std::max(36.f, trackW * (it.w / it.tableW)));
+    const float sx = itemHScrollOffset(app.tab(), it);
+    const float thumbX = trackX + (trackW - thumbW) * (sx / maxScroll);
+    const bool hot = app.dragHScrollBlock == it.blockIndex || app.hoverHScrollBlock == it.blockIndex;
+    app.rt->FillRoundedRectangle({rect(thumbX, trackY, thumbX + thumbW, trackY + trackH), 2.5f, 2.5f},
+                                 hot ? app.brMuted.get() : app.brThumb.get());
+}
+
 void drawTable(App& app, const Item& it) {
     if (!it.rows || !it.cols) return;
-    float left = it.colX[0];
-    float right = it.colX[it.cols - 1] + it.colW[it.cols - 1];
+    const float sx = app.hasTab() ? itemHScrollOffset(app.tab(), it) : 0.f;
+    float left = it.x;
+    float right = it.x + it.w;
     float bottom = it.rowY[it.rows - 1] + it.rowH[it.rows - 1];
     D2D1_ROUNDED_RECT outer = {rect(left, it.y, right, bottom), 10.f, 10.f};
 
@@ -135,16 +268,33 @@ void drawTable(App& app, const Item& it) {
             app.rt->FillRectangle(rect(left, ty, right, ty + 1.f), app.brTableLine.get());
         }
         for (int r = 0; r < it.rows; ++r) {
+            const Block* blk = (app.hasTab() && it.blockIndex >= 0 &&
+                                it.blockIndex < (int)app.tab().doc.blocks.size())
+                             ? &app.tab().doc.blocks[(size_t)it.blockIndex] : nullptr;
+            bool rowSelected = false;
+            if (blk && app.tab().editFirst < 0 && app.tab().ed.hasSelection()) {
+                Pos selA, selB;
+                app.tab().ed.selRange(&selA, &selB);
+                int srcLine = r == 0 ? blk->firstLine : std::min(blk->lastLine, blk->firstLine + r + 1);
+                rowSelected = (srcLine >= selA.line && srcLine <= selB.line);
+            }
+            if (rowSelected) {
+                app.rt->FillRectangle(rect(left, it.rowY[r], right, it.rowY[r] + it.rowH[r]),
+                                      app.brSel.get());
+            }
             for (int c = 0; c < it.cols; ++c) {
+                float cx = it.colX[c] - sx;
+                if (cx + it.colW[c] < left || cx > right) continue;
                 auto& tl = it.cells[(size_t)r * (size_t)it.cols + (size_t)c];
                 if (!tl) continue;
-                D2D1_POINT_2F pt = {it.colX[c] + 10.f, it.rowY[r] + 10.f};
+                D2D1_POINT_2F pt = {cx + 10.f, it.rowY[r] + 10.f};
                 drawFindMatch(app, it.blockIndex, r * it.cols + c, tl.get(), pt);
                 app.rt->DrawTextLayout(pt, tl.get(), app.brText.get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
         }
     }
     app.rt->DrawRoundedRectangle(outer, app.brTableLine.get(), 1.f);
+    drawItemHScrollBar(app, it);
 }
 
 void drawCode(App& app, const Item& it, bool showText = true) {
@@ -152,15 +302,62 @@ void drawCode(App& app, const Item& it, bool showText = true) {
     app.rt->FillRoundedRectangle(rr, app.brCodeBg.get());
     app.rt->DrawRoundedRectangle(rr, app.brBorder.get(), 1.f);
     if (showText && it.tl) {
+        drawItemSelection(app, it);
         D2D1_POINT_2F pt = {it.x + 14.f, it.y + it.codePadY};
         drawFindMatch(app, it.blockIndex, -1, it.tl.get(), pt);
         app.rt->DrawTextLayout(pt, it.tl.get(), app.brCodeText.get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
 }
 
+void drawMathBlock(App& app, const Item& it) {
+    if (!it.math) return;
+    const float bodyH = std::max(1.f, it.h - it.scrollBarH);
+    D2D1_ROUNDED_RECT rr = {rect(it.x, it.y, it.x + it.w, it.y + bodyH), 10.f, 10.f};
+    app.rt->FillRoundedRectangle(rr, app.brPanel.get());
+    drawItemSelection(app, it);
+    {
+        RoundedClip clip(app, rr);
+        const float mw = it.math->w * it.renderScale;
+        const float mh = (it.math->ascent + it.math->descent) * it.renderScale;
+        const float sx = app.hasTab() ? itemHScrollOffset(app.tab(), it) : 0.f;
+        float drawX = (it.tableW > it.w + 1.f)
+                    ? (it.x + 16.f - sx)
+                    : (it.x + std::max(16.f, (it.w - mw) * 0.5f));
+        float drawY = it.y + std::max(10.f, (bodyH - mh) * 0.5f);
+        drawMathBox(app, *it.math, drawX, drawY, it.renderScale);
+    }
+    app.rt->DrawRoundedRectangle(rr, app.brBorder.get(), 1.f);
+    drawItemHScrollBar(app, it);
+}
+
+void drawDiagramBlock(App& app, const Item& it) {
+    if (!it.diagram || !it.diagram->valid) {
+        drawCode(app, it, true);
+        return;
+    }
+    const float bodyH = std::max(1.f, it.h - it.scrollBarH);
+    D2D1_ROUNDED_RECT rr = {rect(it.x, it.y, it.x + it.w, it.y + bodyH), 10.f, 10.f};
+    app.rt->FillRoundedRectangle(rr, app.brCodeBg.get());
+    drawItemSelection(app, it);
+    {
+        RoundedClip clip(app, rr);
+        const float dw = it.diagram->w * it.renderScale;
+        const float dh = it.diagram->h * it.renderScale;
+        const float sx = app.hasTab() ? itemHScrollOffset(app.tab(), it) : 0.f;
+        float drawX = (it.tableW > it.w + 1.f)
+                    ? (it.x + 12.f - sx)
+                    : (it.x + std::max(12.f, (it.w - dw) * 0.5f));
+        float drawY = it.y + std::max(12.f, (bodyH - dh) * 0.5f);
+        drawDiagram(app, *it.diagram, drawX, drawY, it.renderScale);
+    }
+    app.rt->DrawRoundedRectangle(rr, app.brBorder.get(), 1.f);
+    drawItemHScrollBar(app, it);
+}
+
 void drawItem(App& app, const Item& it) {
     switch (it.kind) {
     case BKind::Rule:
+        drawItemSelection(app, it);
         app.rt->FillRectangle(rect(it.x, it.y, it.x + it.w, it.y + 1.f), app.brBorder.get());
         return;
     case BKind::Table:
@@ -169,8 +366,15 @@ void drawItem(App& app, const Item& it) {
     case BKind::Code:
         drawCode(app, it);
         return;
+    case BKind::Math:
+        drawMathBlock(app, it);
+        return;
+    case BKind::Diagram:
+        drawDiagramBlock(app, it);
+        return;
     case BKind::Image:
         drawImageBlock(app, it, it.imgPath);
+        drawItemSelection(app, it);
         return;
     default:
         if (it.quoteDepth > 0) {
@@ -623,7 +827,8 @@ void paint(App& app) {
                     for (; it != t.lay.items.end() && it->y <= t.scrollY + app.viewH() + 200.f; ++it) {
                         if (!t.lay.edit.replacesBlock || it->blockIndex != t.lay.edit.block) {
                             drawItem(app, *it);
-                        } else if (it->kind == BKind::Code) {
+                        } else if (it->kind == BKind::Code || it->kind == BKind::Math ||
+                                   it->kind == BKind::Diagram) {
                             drawCode(app, *it, false);
                         } else if (it->kind == BKind::Image) {
                             drawImageBlock(app, *it, it->imgPath);

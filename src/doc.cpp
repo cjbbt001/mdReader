@@ -97,6 +97,8 @@ struct Ctx {
     std::vector<bool> orderedStack;
     std::vector<int> nextNumberStack;
     bool bold = false, italic = false, code = false, strike = false;
+    int inMath = 0; // 1 inline $, 2 display $$
+    std::wstring mathBuf;
     int inImage = 0;
     bool imageStarted = false;
     int link = -1;
@@ -340,6 +342,14 @@ int onEnterSpan(MD_SPANTYPE t, void* d, void* ud) {
     case MD_SPAN_STRONG: c.bold = true; break;
     case MD_SPAN_CODE: c.code = true; break;
     case MD_SPAN_DEL: c.strike = true; break;
+    case MD_SPAN_LATEXMATH:
+        c.inMath = 1;
+        c.mathBuf.clear();
+        break;
+    case MD_SPAN_LATEXMATH_DISPLAY:
+        c.inMath = 2;
+        c.mathBuf.clear();
+        break;
     case MD_SPAN_A: {
         auto* a = (MD_SPAN_A_DETAIL*)d;
         if (a && a->href.size) {
@@ -370,6 +380,44 @@ int onLeaveSpan(MD_SPANTYPE t, void* d, void* ud) {
     case MD_SPAN_STRONG: c.bold = false; break;
     case MD_SPAN_CODE: c.code = false; break;
     case MD_SPAN_DEL: c.strike = false; break;
+    case MD_SPAN_LATEXMATH: {
+        c.inMath = 0;
+        Block* b = curBlock(c);
+        if (!b || c.mathBuf.empty()) break;
+        Run r;
+        r.text = std::move(c.mathBuf);
+        r.math = true;
+        r.bold = c.bold;
+        r.italic = c.italic;
+        r.link = c.link;
+        (c.inCell ? c.cell : b->runs).push_back(std::move(r));
+        break;
+    }
+    case MD_SPAN_LATEXMATH_DISPLAY: {
+        c.inMath = 0;
+        Block* b = curBlock(c);
+        if (!b) break;
+        std::wstring trimmed = c.mathBuf;
+        size_t a = trimmed.find_first_not_of(L" \t\r\n");
+        if (a == std::wstring::npos) trimmed.clear();
+        else {
+            size_t z = trimmed.find_last_not_of(L" \t\r\n");
+            trimmed = trimmed.substr(a, z - a + 1);
+        }
+        if (!c.inCell && b->kind == BKind::Para && b->runs.empty() && b->code.empty()) {
+            b->kind = BKind::Math;
+            b->code = std::move(trimmed);
+        } else if (!trimmed.empty()) {
+            Run r;
+            r.text = std::move(trimmed);
+            r.math = true;
+            r.bold = c.bold;
+            r.italic = c.italic;
+            r.link = c.link;
+            (c.inCell ? c.cell : b->runs).push_back(std::move(r));
+        }
+        break;
+    }
     case MD_SPAN_A: c.link = -1; break;
     case MD_SPAN_IMG: {
         if (c.inImage) c.inImage--;
@@ -400,6 +448,36 @@ int onText(MD_TEXTTYPE t, const MD_CHAR* s, MD_SIZE n, void* ud) {
     const auto begin = reinterpret_cast<uintptr_t>(s);
     const auto base = reinterpret_cast<uintptr_t>(c.utf8);
     const bool fromSource = begin >= base && begin - base < c.utf8Size;
+
+    if (c.inMath > 0 || t == MD_TEXT_LATEXMATH) {
+        if (c.styles && fromSource && n <= c.utf8Size - (begin - base)) {
+            const size_t offset = begin - base;
+            const UINT32 start = c.sourceOffsets[offset];
+            c.styles->push_back({start, c.sourceOffsets[offset + n] - start,
+                                 c.bold, c.italic, true, c.strike, c.link >= 0});
+        }
+        if (!fromSource) {
+            c.mathBuf.push_back(c.inMath == 2 ? L'\n' : L' ');
+        } else {
+            c.mathBuf += widen(s, (size_t)n);
+        }
+        return 0;
+    }
+
+    if (Block* cb = curBlock(c); cb && cb->kind == BKind::Math && t != MD_TEXT_SOFTBR && t != MD_TEXT_BR) {
+        std::wstring chk = widen(s, (size_t)n);
+        if (chk.find_first_not_of(L" \t\r\n") != std::wstring::npos) {
+            cb->kind = BKind::Para;
+            if (!cb->code.empty()) {
+                Run mr;
+                mr.text = std::move(cb->code);
+                mr.math = true;
+                cb->runs.push_back(std::move(mr));
+                cb->code.clear();
+            }
+        }
+    }
+
     if (fromSource && (!c.inImage || !c.imageStarted)) {
         advanceInlineLine(c, (MD_SIZE)(begin - base));
         c.imageStarted = c.inImage > 0;
@@ -469,7 +547,7 @@ void autolinkRuns(std::vector<Run>& runs, std::vector<std::wstring>& links) {
     std::vector<Run> out;
     out.reserve(runs.size());
     for (auto& r : runs) {
-        if (r.link >= 0 || r.code || r.text.size() < 7) {
+        if (r.link >= 0 || r.code || r.math || r.text.size() < 7) {
             out.push_back(std::move(r));
             continue;
         }
@@ -559,6 +637,7 @@ bool parseText(const std::wstring& text, Doc& doc, std::vector<SourceStyle>* sty
     MD_PARSER parser = {};
     parser.abi_version = 0;
     parser.flags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS |
+                   MD_FLAG_LATEXMATHSPANS |
                    MD_FLAG_PERMISSIVEURLAUTOLINKS | MD_FLAG_PERMISSIVEWWWAUTOLINKS |
                    MD_FLAG_PERMISSIVEEMAILAUTOLINKS | MD_FLAG_NOHTML;
     parser.enter_block = onEnterBlock;
@@ -606,6 +685,85 @@ bool parseText(const std::wstring& text, Doc& doc, std::vector<SourceStyle>* sty
         doc.blocks.push_back(std::move(block));
     }
     fillUntil(lineCount);
+
+    auto trimW = [](std::wstring s) -> std::wstring {
+        size_t a = s.find_first_not_of(L" \t\r\n");
+        if (a == std::wstring::npos) return {};
+        size_t z = s.find_last_not_of(L" \t\r\n");
+        return s.substr(a, z - a + 1);
+    };
+    auto rawLineW = [&](int ln) -> std::wstring {
+        if (ln < 0 || ln >= lineCount) return {};
+        const size_t st = c.lineStarts[(size_t)ln];
+        size_t en = ln + 1 < lineCount ? c.lineStarts[(size_t)ln + 1] : utf8.size();
+        while (en > st && (utf8[en - 1] == '\n' || utf8[en - 1] == '\r')) --en;
+        return widen(utf8.data() + st, en - st);
+    };
+
+    // Promote fenced math/latex/tex and mermaid/mmd code blocks, and merge standalone $$ / \[ ... \] blocks
+    std::vector<Block> finalBlocks;
+    finalBlocks.reserve(doc.blocks.size());
+    for (size_t i = 0; i < doc.blocks.size(); ++i) {
+        Block& b = doc.blocks[i];
+        if (b.kind == BKind::Code && b.fenced) {
+            std::wstring lang = trimW(b.lang);
+            for (wchar_t& ch : lang) ch = (wchar_t)towlower((wint_t)ch);
+            if (lang == L"math" || lang == L"latex" || lang == L"tex") {
+                b.kind = BKind::Math;
+                b.code = trimW(b.code);
+                finalBlocks.push_back(std::move(b));
+                continue;
+            }
+            if (lang == L"mermaid" || lang == L"mmd") {
+                b.kind = BKind::Diagram;
+                finalBlocks.push_back(std::move(b));
+                continue;
+            }
+        }
+        if (b.kind == BKind::Para && b.firstLine == b.lastLine) {
+            std::wstring raw = trimW(rawLineW(b.firstLine));
+            if ((raw.size() >= 4 && raw.rfind(L"$$", 0) == 0 && raw.compare(raw.size() - 2, 2, L"$$") == 0) ||
+                (raw.size() >= 4 && raw.rfind(L"\\[", 0) == 0 && raw.compare(raw.size() - 2, 2, L"\\]") == 0)) {
+                b.kind = BKind::Math;
+                b.runs.clear();
+                b.code = trimW(raw.substr(2, raw.size() - 4));
+                finalBlocks.push_back(std::move(b));
+                continue;
+            }
+            if (raw == L"$$" || raw == L"\\[") {
+                const wchar_t* closer = (raw == L"$$") ? L"$$" : L"\\]";
+                size_t closeIdx = (size_t)-1;
+                for (size_t j = i + 1; j < doc.blocks.size(); ++j) {
+                    if (doc.blocks[j].kind == BKind::Para &&
+                        doc.blocks[j].firstLine == doc.blocks[j].lastLine &&
+                        trimW(rawLineW(doc.blocks[j].firstLine)) == closer) {
+                        closeIdx = j;
+                        break;
+                    }
+                }
+                if (closeIdx != (size_t)-1) {
+                    std::wstring tex;
+                    for (int ln = b.firstLine + 1; ln < doc.blocks[closeIdx].firstLine; ++ln) {
+                        if (!tex.empty()) tex += L'\n';
+                        tex += rawLineW(ln);
+                    }
+                    Block mathBlk;
+                    mathBlk.kind = BKind::Math;
+                    mathBlk.firstLine = b.firstLine;
+                    mathBlk.lastLine = doc.blocks[closeIdx].lastLine;
+                    mathBlk.quoteDepth = b.quoteDepth;
+                    mathBlk.listDepth = b.listDepth;
+                    mathBlk.code = trimW(std::move(tex));
+                    finalBlocks.push_back(std::move(mathBlk));
+                    i = closeIdx;
+                    continue;
+                }
+            }
+        }
+        finalBlocks.push_back(std::move(b));
+    }
+    doc.blocks = std::move(finalBlocks);
+
     for (auto& block : doc.blocks) {
         if (!block.runs.empty()) autolinkRuns(block.runs, doc.links);
         for (auto& row : block.cells)

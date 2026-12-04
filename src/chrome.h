@@ -37,6 +37,8 @@ struct ChromeHit {
 void drawChrome(App& app);
 ChromeHit chromeHitTest(const App& app, float x, float y);
 int chromeHoverButtonAt(const App& app, float x, float y);
+D2D1_RECT_F tabRectAt(const App& app, int index);
+int tabDropTargetAt(const App& app, float dragLeftX, float* clampedLeftOut = nullptr);
 D2D1_RECT_F tabOverflowRect(const App& app);
 D2D1_RECT_F findBarRect(const App& app);
 D2D1_RECT_F findInputRect(const App& app);

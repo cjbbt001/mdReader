@@ -4,6 +4,7 @@
 #include "layout.h"
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 enum class Mode { Preview, Source };
@@ -117,4 +118,5 @@ struct Tab {
     float pendingOffset = 0.f;
     float layoutWidth = -1.f;
     int charCount = 0;
+    std::unordered_map<int, float> hScroll;
 };

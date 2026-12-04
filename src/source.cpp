@@ -29,6 +29,26 @@ ComPtr<IDWriteTextLayout> makeSourceLineLayout(App& app, const std::wstring& lin
     return tl;
 }
 
+bool hasActiveSourceIme(const App& app, int ln) {
+    return !app.findOpen && !app.imeComp.empty() && app.hasTab() &&
+           app.tab().mode == Mode::Source && ln == app.tab().ed.caret.line;
+}
+
+ComPtr<IDWriteTextLayout> makeSourceCompLayout(App& app, int ln, float wrapW) {
+    const Editor& ed = app.tab().ed;
+    const std::wstring& line = ed.line(ln);
+    const int col = std::clamp(ed.caret.col, 0, (int)line.size());
+    std::wstring display = line;
+    display.insert((size_t)col, app.imeComp);
+    ComPtr<IDWriteTextLayout> tl = makeSourceLineLayout(app, display, wrapW);
+    if (tl && !app.imeComp.empty()) {
+        DWRITE_TEXT_RANGE r = {(UINT32)col, (UINT32)app.imeComp.size()};
+        tl->SetUnderline(TRUE, r);
+        if (app.brText) tl->SetDrawingEffect(app.brText.get(), r);
+    }
+    return tl;
+}
+
 int lineAtDocY(const SourceLayout& src, float docY) {
     if (src.lineY.empty()) return 0;
     auto it = std::upper_bound(src.lineY.begin(), src.lineY.end(), docY);
@@ -148,9 +168,19 @@ bool srcCaretPoint(App& app, float& x, float& y, float& height) {
     int ln = std::clamp(ed.caret.line, 0, ed.lineCount() - 1);
     float lx = 0.f, ly = 0.f;
     ComPtr<IDWriteTextLayout> temp;
-    if (IDWriteTextLayout* tl = layoutForLine(app, ln, temp)) {
+    const bool imeHere = hasActiveSourceIme(app, ln);
+    IDWriteTextLayout* tl = nullptr;
+    UINT32 pos = (UINT32)ed.caret.col;
+    if (imeHere) {
+        temp = makeSourceCompLayout(app, ln, tab.src.wrapWidth);
+        tl = temp.get();
+        pos += (UINT32)std::clamp(app.imeCompCursor, 0, (int)app.imeComp.size());
+    } else {
+        tl = layoutForLine(app, ln, temp);
+    }
+    if (tl) {
         DWRITE_HIT_TEST_METRICS hit = {};
-        tl->HitTestTextPosition((UINT32)ed.caret.col, FALSE, &lx, &ly, &hit);
+        tl->HitTestTextPosition(pos, FALSE, &lx, &ly, &hit);
         ly = std::floor(ly / kLineH) * kLineH;
     }
     x = srcTextLeft(app) + lx;
@@ -388,7 +418,21 @@ void srcDraw(App& app) {
                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
         ComPtr<IDWriteTextLayout> temp;
-        IDWriteTextLayout* tl = layoutForLine(app, ln, temp);
+        const bool imeHere = hasActiveSourceIme(app, ln);
+        IDWriteTextLayout* tl = nullptr;
+        if (imeHere) {
+            temp = makeSourceCompLayout(app, ln, src.wrapWidth);
+            tl = temp.get();
+            if (tl) {
+                DWRITE_TEXT_METRICS m = {};
+                if (SUCCEEDED(tl->GetMetrics(&m)) && m.height > h) {
+                    app.rt->FillRectangle(rect(gutterRight + 1.f, y, card.right, y + m.height),
+                                          app.brSurface.get());
+                }
+            }
+        } else {
+            tl = layoutForLine(app, ln, temp);
+        }
 
         if (hasSel && ln >= selA.line && ln <= selB.line) {
             const int len = (int)ed.line(ln).size();

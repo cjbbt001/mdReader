@@ -2,12 +2,12 @@
 #include "common.h"
 #include <vector>
 
-enum class BKind { Para, Heading, Code, Quote, Bullet, Ordered, Rule, Table, Image };
+enum class BKind { Para, Heading, Code, Quote, Bullet, Ordered, Rule, Table, Image, Math, Diagram };
 
 // One styled slice of inline text.
 struct Run {
     std::wstring text;
-    bool bold = false, italic = false, code = false, strike = false;
+    bool bold = false, italic = false, code = false, strike = false, math = false;
     int link = -1;
     int tok = 0;  // 0 none, 1 keyword, 2 string, 3 comment, 4 number
     bool operator==(const Run&) const = default;

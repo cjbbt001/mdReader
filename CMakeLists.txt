@@ -21,6 +21,8 @@ add_executable(MdReader WIN32
     src/images.cpp
     src/highlight.cpp
     src/translate.cpp
+    src/math.cpp
+    src/diagram.cpp
     res/mdreader.rc)
 target_include_directories(MdReader PRIVATE res)
 target_link_libraries(MdReader PRIVATE md4c d2d1 dwrite ole32 comdlg32 shell32 dwmapi uxtheme imm32 windowscodecs shlwapi winhttp winmm uuid gdi32 user32)

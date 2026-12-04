@@ -90,17 +90,53 @@ bool onOutlineSash(const App& app, float x, float y) {
     return app.hasTab() && app.showOutline && hitRect(app.outlineSashRect(), x, y);
 }
 
+void updatePathReferences(App& app, const std::wstring& oldPath, const std::wstring& newPath) {
+    if (_wcsicmp(app.lastFile.c_str(), oldPath.c_str()) == 0) app.lastFile = newPath;
+    for (auto& pos : app.readingPositions) {
+        if (_wcsicmp(pos.path.c_str(), oldPath.c_str()) == 0) pos.path = newPath;
+    }
+}
+
 void checkExternalFile(App& app, int index) {
     Tab& tab = app.tabs[(size_t)index];
     if (tab.path.empty() ||
         (index == app.active && (app.composing || app.selecting || app.dragThumb || app.dragOutline)))
         return;
-    const auto disk = fileStamp(tab.path);
+    auto disk = fileStamp(tab.path);
     if (!disk) return;
+
+    bool pathUpdated = false;
+    if (disk->exists) {
+        if (auto canon = canonicalFilePath(tab.path)) {
+            if (_wcsicmp(canon->c_str(), tab.path.c_str()) == 0 && *canon != tab.path) {
+                updatePathReferences(app, tab.path, *canon);
+                tab.path = *canon;
+                tab.name = fileNameOf(*canon);
+                pathUpdated = true;
+            }
+        }
+    } else if (tab.fileStamp.exists) {
+        if (auto renamed = findRenamedPath(tab.path, tab.fileStamp)) {
+            updatePathReferences(app, tab.path, *renamed);
+            tab.path = *renamed;
+            tab.name = fileNameOf(*renamed);
+            pathUpdated = true;
+            auto newDisk = fileStamp(tab.path);
+            if (newDisk) disk = newDisk;
+            if (disk->exists && disk->modified == tab.fileStamp.modified &&
+                disk->size == tab.fileStamp.size) {
+                tab.fileStamp = *disk;
+                tab.diskChanged = false;
+                InvalidateRect(app.hwnd, nullptr, FALSE);
+                return;
+            }
+        }
+    }
+
     const bool changed = *disk != tab.fileStamp;
-    if (changed != tab.diskChanged) {
+    if (changed != tab.diskChanged || pathUpdated) {
         tab.diskChanged = changed;
-        if (index == app.active) InvalidateRect(app.hwnd, nullptr, FALSE);
+        if (index == app.active || pathUpdated) InvalidateRect(app.hwnd, nullptr, FALSE);
     }
     if (!changed || tab.dirty || !disk->exists) return;
 
@@ -112,7 +148,7 @@ void checkExternalFile(App& app, int index) {
     setEncoding(tab, text, bom);
     tab.fileStamp = loaded;
     tab.diskChanged = false;
-    if (index == app.active) InvalidateRect(app.hwnd, nullptr, FALSE);
+    InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
 bool openDocument(App& app, const std::wstring& pathIn, bool showError) {
@@ -458,25 +494,58 @@ void regWriteStr(const wchar_t* subkey, const wchar_t* name, const std::wstring&
     RegCloseKey(k);
 }
 
+void clearImeComp(App& app) {
+    app.composing = false;
+    app.imeComp.clear();
+    app.imeCompCursor = 0;
+}
+
 void positionIme(App& app) {
     if (!app.hasTab()) return;
     HIMC imc = ImmGetContext(app.hwnd);
     if (!imc) return;
-    COMPOSITIONFORM cf = {};
-    cf.dwStyle = CFS_POINT;
     float x = app.contentLeft(), y = app.contentTop(), height = srcLineHeight();
     if (app.findOpen) {
         const auto in = findInputRect(app);
         x = in.left;
         y = in.top;
         height = in.bottom - in.top;
+        std::wstring prefix = app.findQuery;
+        if (!app.imeComp.empty()) {
+            int cur = std::clamp(app.imeCompCursor, 0, (int)app.imeComp.size());
+            prefix += app.imeComp.substr(0, (size_t)cur);
+        }
+        if (!prefix.empty()) {
+            ComPtr<IDWriteTextLayout> tl;
+            if (SUCCEEDED(app.dwrite->CreateTextLayout(prefix.c_str(), (UINT32)prefix.size(),
+                                                       app.fmtStatus.get(), 10000.f, 40.f, tl.put()))) {
+                DWRITE_TEXT_METRICS m = {};
+                tl->GetMetrics(&m);
+                x = std::min(in.right - 2.f, x + m.widthIncludingTrailingWhitespace);
+            }
+        }
     } else if (app.tab().mode == Mode::Source) {
         srcCaretPoint(app, x, y, height);
     } else {
         previewCaretPoint(app, x, y, height);
     }
-    cf.ptCurrentPos = {(LONG)(x * app.dpi / 96.f), (LONG)((y + height) * app.dpi / 96.f)};
+    const LONG px = (LONG)(x * app.dpi / 96.f);
+    const LONG py = (LONG)(y * app.dpi / 96.f);
+    const LONG ph = std::max(1L, (LONG)(height * app.dpi / 96.f));
+    COMPOSITIONFORM cf = {};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos = {px, py};
     ImmSetCompositionWindow(imc, &cf);
+    CANDIDATEFORM cand = {};
+    cand.dwIndex = 0;
+    cand.dwStyle = CFS_EXCLUDE;
+    cand.ptCurrentPos = {px, py + ph};
+    cand.rcArea = {px, py, px + 2, py + ph};
+    ImmSetCandidateWindow(imc, &cand);
+    LOGFONTW lf = {};
+    lf.lfHeight = -std::max(12L, (LONG)(height * 0.72f * app.dpi / 96.f));
+    wcscpy_s(lf.lfFaceName, L"Segoe UI");
+    ImmSetCompositionFontW(imc, &lf);
     ImmReleaseContext(app.hwnd, imc);
 }
 
@@ -608,7 +677,6 @@ void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift) {
         case 'N': newTab(app, L"", L""); return;
         case 'O': handleChrome(app, ChromeAction::Open, -1); return;
         case 'S': saveTab(app); return;
-        case 'W': if (app.hasTab()) closeTab(app, app.active); return;
         case 'E': toggleMode(app); return;
         case 'J': toggleOutline(app); return;
         case 'F': findOpenBar(app); return;
@@ -625,6 +693,22 @@ void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift) {
             if (!app.tabs.empty()) selectTab(app, (app.active + 1) % (int)app.tabs.size());
             return;
         default: break;
+        }
+    }
+
+    if (app.hasTab() && app.tab().mode == Mode::Preview && app.tab().editFirst < 0 &&
+        app.tab().ed.hasSelection()) {
+        Tab& tab = app.tab();
+        if (vk == VK_ESCAPE) {
+            tab.ed.moveTo(tab.ed.caret, false);
+            InvalidateRect(app.hwnd, nullptr, FALSE);
+            return;
+        }
+        if (vk == VK_BACK || vk == VK_DELETE) {
+            tab.ed.snapshot(GetTickCount64());
+            tab.ed.deleteSelection();
+            updatePreviewEditor(app, true);
+            return;
         }
     }
 
@@ -686,6 +770,7 @@ bool openPath(App& app, const std::wstring& path) { return openDocument(app, pat
 
 void selectTab(App& app, int index) {
     if (index < 0 || index >= (int)app.tabs.size()) return;
+    clearImeComp(app);
     translateDismissAll(app);
     if (app.hasTab() && app.active != index) finishPreviewEdit(app);
     app.active = index;
@@ -702,6 +787,7 @@ void selectTab(App& app, int index) {
 
 void closeTab(App& app, int index) {
     if (index < 0 || index >= (int)app.tabs.size() || !confirmClose(app, index)) return;
+    clearImeComp(app);
     translateDismissAll(app);
     if (app.active == index) finishPreviewEdit(app);
     rememberReadingPosition(app, app.tabs[(size_t)index]);
@@ -718,6 +804,7 @@ void closeTab(App& app, int index) {
 
 void switchMode(App& app, Mode mode) {
     if (!app.hasTab() || app.tab().mode == mode) return;
+    clearImeComp(app);
     translateDismissAll(app);
     Tab& t = app.tab();
     if (mode == Mode::Preview) {
@@ -816,7 +903,7 @@ void edInsertText(App& app, const std::wstring& s) {
 
 void edSelectAll(App& app) {
     if (!app.hasTab()) return;
-    prepareEditor(app);
+    if (app.tab().mode == Mode::Preview) exitPreviewInlineEdit(app);
     Editor& ed = app.tab().ed;
     ed.anchor = {0, 0};
     ed.caret = {ed.lineCount() - 1, (int)ed.lines.back().size()};
@@ -896,13 +983,23 @@ void edMouseDown(App& app, float x, float y, bool extend) {
 
 void edMouseDrag(App& app, float x, float y) {
     if (!app.hasTab()) return;
+    Tab& tab = app.tab();
     Pos p;
-    if (app.tab().mode == Mode::Preview) {
-        if (!previewHitEditor(app, x, y, p)) return;
-    } else {
-        srcHitTestPoint(app, x, y, &p);
+    if (tab.mode == Mode::Preview) {
+        if (y < app.contentTop() + 14.f) scrollTo(app, tab.scrollY - 24.f);
+        else if (y > app.cardBottom() - 14.f) scrollTo(app, tab.scrollY + 24.f);
+        if (!previewHitPoint(app, x, y, p)) return;
+        tab.ed.moveTo(p, true);
+        Pos a, b;
+        tab.ed.selRange(&a, &b);
+        if (tab.editFirst >= 0 && (a.line < tab.editFirst || b.line > tab.editLast)) {
+            exitPreviewInlineEdit(app);
+        }
+        InvalidateRect(app.hwnd, nullptr, FALSE);
+        return;
     }
-    app.tab().ed.moveTo(p, true);
+    srcHitTestPoint(app, x, y, &p);
+    tab.ed.moveTo(p, true);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
@@ -1067,6 +1164,7 @@ void findOpenBar(App& app) {
 }
 
 void findClose(App& app) {
+    clearImeComp(app);
     app.findOpen = false;
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
@@ -1398,6 +1496,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         ChromeHit hit = chromeHitTest(*app, x, y);
         if (hit.action != ChromeAction::None) {
+            if (hit.action == ChromeAction::SelectTab) {
+                selectTab(*app, hit.index);
+                if (app->tabs.size() > 1) {
+                    D2D1_RECT_F tr = tabRectAt(*app, hit.index);
+                    if (tr.right > tr.left) {
+                        app->dragTab = hit.index;
+                        app->draggingTab = false;
+                        app->dragTabStartX = x;
+                        app->dragTabGrabX = x - tr.left;
+                        app->dragTabX = tr.left;
+                        SetCapture(h);
+                    }
+                }
+                return 0;
+            }
             handleChrome(*app, hit.action, hit.index);
             return 0;
         }
@@ -1435,6 +1548,24 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             app->dragThumb = true;
             SetCapture(h);
             return 0;
+        }
+
+        // Item horizontal scrollbar drag (tables, wide math, diagrams)
+        if (app->tab().mode == Mode::Preview) {
+            int hBlock = -1;
+            float thumbX = 0.f, thumbW = 0.f, trackX = 0.f, trackW = 0.f, maxScroll = 0.f;
+            if (previewHitHScrollBar(*app, x, y, hBlock, thumbX, thumbW, trackX, trackW, maxScroll)) {
+                app->dragHScrollGrab = (x >= thumbX && x <= thumbX + thumbW) ? (x - thumbX) : (thumbW * 0.5f);
+                if (x < thumbX || x > thumbX + thumbW) {
+                    float span = std::max(1.f, trackW - thumbW);
+                    float t = std::clamp((x - app->dragHScrollGrab - trackX) / span, 0.f, 1.f);
+                    app->tab().hScroll[hBlock] = t * maxScroll;
+                }
+                app->dragHScrollBlock = hBlock;
+                SetCapture(h);
+                InvalidateRect(h, nullptr, FALSE);
+                return 0;
+            }
         }
 
         if (app->findOpen) findClose(*app);
@@ -1486,13 +1617,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_CAPTURECHANGED:
         app->dragThumb = app->selecting = app->dragOutline = false;
+        app->dragHScrollBlock = -1;
+        app->dragTab = -1;
+        app->draggingTab = false;
         app->translate.altSelectArmed = false;
         return 0;
 
     case WM_KILLFOCUS:
         translateDismissAll(*app);
         if (app->hasTab()) {
-            app->composing = false;
+            clearImeComp(*app);
             app->pendingSurrogate = 0;
             finishPreviewEdit(*app);
             InvalidateRect(h, nullptr, FALSE);
@@ -1503,8 +1637,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         const bool wasSelecting = app->selecting;
         const bool altTriggered = app->translate.altSelectArmed || ((GetKeyState(VK_MENU) & 0x8000) != 0);
         app->translate.altSelectArmed = false;
-        if (app->dragThumb || app->selecting || app->dragOutline) {
+        if (app->dragTab >= 0 || app->draggingTab) {
+            app->dragTab = -1;
+            app->draggingTab = false;
+            ReleaseCapture();
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        if (app->dragThumb || app->selecting || app->dragOutline || app->dragHScrollBlock >= 0) {
             app->dragThumb = app->selecting = app->dragOutline = false;
+            app->dragHScrollBlock = -1;
             ReleaseCapture();
             if (wasSelecting && app->translate.enabled && altTriggered &&
                 app->hasTab() && app->tab().ed.hasSelection()) {
@@ -1519,6 +1661,29 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         float x = dipX(*app, GET_X_LPARAM(lp));
         float y = dipY(*app, GET_Y_LPARAM(lp));
+        if (app->dragTab >= 0) {
+            if (!app->draggingTab && std::fabs(x - app->dragTabStartX) >= 5.f)
+                app->draggingTab = true;
+            if (app->draggingTab) {
+                int target = tabDropTargetAt(*app, x - app->dragTabGrabX, &app->dragTabX);
+                if (target >= 0 && target != app->dragTab && target < (int)app->tabs.size()) {
+                    if (target < app->dragTab) {
+                        std::rotate(app->tabs.begin() + target,
+                                    app->tabs.begin() + app->dragTab,
+                                    app->tabs.begin() + app->dragTab + 1);
+                    } else {
+                        std::rotate(app->tabs.begin() + app->dragTab,
+                                    app->tabs.begin() + app->dragTab + 1,
+                                    app->tabs.begin() + target + 1);
+                    }
+                    app->dragTab = target;
+                    app->active = target;
+                    app->hoverTab = target;
+                }
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (app->dragOutline) {
             app->outlineW = app->dragOutlineStartW + (app->dragOutlineStartX - x);
             clampOutlineWidth(*app);
@@ -1530,6 +1695,23 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (app->dragThumb) { scrollToThumb(*app, y - app->dragGrab); return 0; }
+        if (app->dragHScrollBlock >= 0 && app->hasTab()) {
+            const Tab& tab = app->tab();
+            for (const auto& it : tab.lay.items) {
+                if (it.blockIndex == app->dragHScrollBlock && it.tableW > it.w + 1.f) {
+                    const float trackX = it.x + 8.f;
+                    const float trackW = std::max(24.f, it.w - 16.f);
+                    const float thumbW = std::min(trackW, std::max(36.f, trackW * (it.w / it.tableW)));
+                    const float maxScroll = std::max(1.f, it.tableW - it.w);
+                    const float span = std::max(1.f, trackW - thumbW);
+                    float t = std::clamp((x - app->dragHScrollGrab - trackX) / span, 0.f, 1.f);
+                    app->tab().hScroll[it.blockIndex] = t * maxScroll;
+                    InvalidateRect(h, nullptr, FALSE);
+                    break;
+                }
+            }
+            return 0;
+        }
         if (app->selecting) { edMouseDrag(*app, x, y); return 0; }
         translateMouseMove(*app, x, y);
 
@@ -1559,13 +1741,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
 
+        int hoverH = -1;
+        if (app->hasTab() && app->tab().mode == Mode::Preview) {
+            float tx, tw, rx, rw, ms;
+            previewHitHScrollBar(*app, x, y, hoverH, tx, tw, rx, rw, ms);
+        }
+
         if (nc != app->ncHover || hover != app->hoverBtn || hTab != app->hoverTab ||
-            closeTab != app->hoverCloseTab || sash != app->hoverSash || hLink != app->hoverLink) {
+            closeTab != app->hoverCloseTab || sash != app->hoverSash ||
+            hoverH != app->hoverHScrollBlock || hLink != app->hoverLink) {
             app->ncHover = nc;
             app->hoverBtn = hover;
             app->hoverTab = hTab;
             app->hoverCloseTab = closeTab;
             app->hoverSash = sash;
+            app->hoverHScrollBlock = hoverH;
             app->hoverLink = std::move(hLink);
             InvalidateRect(h, nullptr, FALSE);
         }
@@ -1578,7 +1768,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(h, &pt);
             float x = dipX(*app, pt.x);
+            float y = dipY(*app, pt.y);
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0 &&
+                previewScrollItemHorizAt(*app, x, y, -delta / 120.f * 64.f)) {
+                return 0;
+            }
             if (app->showOutline && x >= app->outlineCardRect().left) {
                 scrollOutline(*app, -delta / 120.f * 78.f);
                 return 0;
@@ -1589,6 +1784,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             float dy = -(float)delta / 120.f * (float)lines * 22.f;
             if (app->tab().mode == Mode::Source) srcScrollBy(*app, dy);
             else scrollTo(*app, app->tab().scrollY + dy);
+        }
+        return 0;
+
+    case WM_MOUSEHWHEEL:
+        translateDismissAll(*app);
+        if (app->hasTab()) {
+            POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(h, &pt);
+            float x = dipX(*app, pt.x);
+            float y = dipY(*app, pt.y);
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (previewScrollItemHorizAt(*app, x, y, delta / 120.f * 64.f)) return 0;
         }
         return 0;
 
@@ -1620,33 +1827,79 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_IME_STARTCOMPOSITION:
         app->composing = true;
+        app->imeComp.clear();
+        app->imeCompCursor = 0;
+        if (!app->findOpen && app->hasTab()) prepareEditor(*app);
         positionIme(*app);
-        break;
+        return 0;
 
-    case WM_IME_ENDCOMPOSITION:
-        app->composing = false;
-        break;
+    case WM_IME_ENDCOMPOSITION: {
+        const bool hadComp = !app->imeComp.empty();
+        clearImeComp(*app);
+        if (hadComp) {
+            if (!app->findOpen && app->hasTab() && app->tab().mode == Mode::Preview &&
+                app->tab().editFirst >= 0) {
+                layoutPreviewEditor(*app);
+            }
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    }
 
-    case WM_IME_COMPOSITION:
-        if (lp & GCS_RESULTSTR) {
-            if (HIMC imc = ImmGetContext(h)) {
+    case WM_IME_COMPOSITION: {
+        bool refreshPreview = false;
+        if (HIMC imc = ImmGetContext(h)) {
+            if (lp & GCS_RESULTSTR) {
                 LONG bytes = ImmGetCompositionStringW(imc, GCS_RESULTSTR, nullptr, 0);
+                app->imeComp.clear();
+                app->imeCompCursor = 0;
                 if (bytes > 0) {
                     std::wstring s((size_t)(bytes / sizeof(wchar_t)), L'\0');
                     ImmGetCompositionStringW(imc, GCS_RESULTSTR, &s[0], bytes);
-                    if (app->findOpen) {
-                        app->findQuery += s;
-                        findRefresh(*app);
-                        findJump(*app);
-                    } else {
-                        edInsertText(*app, s);
+                    while (!s.empty() && s.back() == L'\0') s.pop_back();
+                    if (!s.empty()) {
+                        if (app->findOpen) {
+                            app->findQuery += s;
+                            findRefresh(*app);
+                            findJump(*app);
+                        } else {
+                            edInsertText(*app, s);
+                        }
                     }
                 }
-                ImmReleaseContext(h, imc);
+                refreshPreview = true;
             }
+            if (lp & GCS_COMPSTR) {
+                LONG bytes = ImmGetCompositionStringW(imc, GCS_COMPSTR, nullptr, 0);
+                app->imeComp.clear();
+                if (bytes > 0) {
+                    app->imeComp.resize((size_t)(bytes / sizeof(wchar_t)), L'\0');
+                    ImmGetCompositionStringW(imc, GCS_COMPSTR, &app->imeComp[0], bytes);
+                    while (!app->imeComp.empty() && app->imeComp.back() == L'\0') app->imeComp.pop_back();
+                }
+                LONG cpos = ImmGetCompositionStringW(imc, GCS_CURSORPOS, nullptr, 0);
+                app->imeCompCursor = std::clamp((int)cpos, 0, (int)app->imeComp.size());
+                refreshPreview = true;
+            } else if (lp == 0) {
+                app->imeComp.clear();
+                app->imeCompCursor = 0;
+                refreshPreview = true;
+            }
+            ImmReleaseContext(h, imc);
+        }
+        if (refreshPreview) {
+            if (!app->findOpen && app->hasTab() && app->tab().mode == Mode::Preview &&
+                app->tab().editFirst >= 0) {
+                layoutPreviewEditor(*app);
+                revealPreviewCaret(*app, true);
+            } else if (!app->findOpen && app->hasTab() && app->tab().mode == Mode::Source) {
+                edEnsureCaretVisible(*app);
+            }
+            InvalidateRect(h, nullptr, FALSE);
         }
         positionIme(*app);
         return 0;
+    }
 
     case WM_KEYDOWN:
         onKeyDown(*app, wp, (GetKeyState(VK_CONTROL) & 0x8000) != 0,

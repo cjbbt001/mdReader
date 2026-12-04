@@ -1,4 +1,6 @@
 #include "app.h"
+#include "diagram.h"
+#include "math.h"
 #include <algorithm>
 #include <cmath>
 #include <string_view>
@@ -35,6 +37,8 @@ float gapBefore(const Block& b) {
     case BKind::Code: return 8.f;
     case BKind::Rule: return 12.f;
     case BKind::Table: return 12.f;
+    case BKind::Math: return 10.f;
+    case BKind::Diagram: return 10.f;
     case BKind::Bullet:
     case BKind::Ordered:
     case BKind::Para: return 0.f;
@@ -51,6 +55,8 @@ float gapAfter(const Block& b) {
     case BKind::Code: return 16.f;
     case BKind::Rule: return 18.f;
     case BKind::Table: return 18.f;
+    case BKind::Math: return 14.f;
+    case BKind::Diagram: return 16.f;
     case BKind::Bullet:
     case BKind::Ordered:
     case BKind::Para: return 0.f;
@@ -80,8 +86,27 @@ ComPtr<IDWriteTextLayout> makeLayout(App& app, const std::vector<Run>& runs,
                                             tl.put())))
         return tl;
 
+    float baseSize = 15.5f;
+    float lineH = 0.f, baseline = 0.f;
+    if (fmt) {
+        baseSize = fmt->GetFontSize();
+        DWRITE_LINE_SPACING_METHOD method;
+        fmt->GetLineSpacing(&method, &lineH, &baseline);
+    }
+    bool tallInline = false;
+
     for (const auto& sp : spans) {
         DWRITE_TEXT_RANGE range = {sp.start, sp.len};
+        if (sp.r->math) {
+            float mh = 0.f;
+            float msize = std::max(12.5f, baseSize * 0.96f);
+            auto inlineObj = makeInlineMathObject(app, sp.r->text, msize, &mh);
+            if (inlineObj) {
+                tl->SetInlineObject(inlineObj.get(), range);
+                if (lineH > 0.f && mh > lineH - 2.f) tallInline = true;
+            }
+            continue;
+        }
         if (sp.r->bold) tl->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
         if (sp.r->italic) tl->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
         if (sp.r->strike) tl->SetStrikethrough(TRUE, range);
@@ -105,6 +130,7 @@ ComPtr<IDWriteTextLayout> makeLayout(App& app, const std::vector<Run>& runs,
         default: break;
         }
     }
+    if (tallInline) tl->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_DEFAULT, 0.f, 0.f);
     return tl;
 }
 
@@ -122,31 +148,64 @@ Item layoutTable(App& app, const Block& b, float y, float cx, float cw) {
     for (const auto& r : b.cells) cols = std::max(cols, (int)r.size());
     if (!rows || !cols) { it.h = 0.f; return it; }
 
-    std::vector<float> need(cols, 24.f);
+    std::vector<float> nat(cols, 48.f);
     for (const auto& r : b.cells) {
         for (int c = 0; c < (int)r.size(); ++c) {
             auto tl = makeLayout(app, r[c], app.fmtTable.get(), 10000.f);
             if (tl) {
                 DWRITE_TEXT_METRICS m = {};
                 tl->GetMetrics(&m);
-                need[c] = std::max(need[c], m.widthIncludingTrailingWhitespace);
+                nat[c] = std::max(nat[c], m.widthIncludingTrailingWhitespace + pad * 2.f);
             }
         }
     }
-    float total = 0.f;
-    for (int c = 0; c < cols; ++c) { need[c] += pad * 2.f; total += need[c]; }
-    if (total > cw) {
-        float k = cw / total;
-        for (auto& w : need) w = std::max(48.f, w * k);
-    }
-    total = 0.f;
-    for (auto w : need) total += w;
-    if (total < cw) {
-        float extra = (cw - total) / (float)cols;
-        for (auto& w : need) w += extra;
+    std::vector<float> pref(cols), floorW(cols);
+    float sumPref = 0.f, sumFloor = 0.f;
+    for (int c = 0; c < cols; ++c) {
+        pref[c] = std::min(nat[c], 280.f);
+        floorW[c] = std::min(pref[c], 110.f);
+        sumPref += pref[c];
+        sumFloor += floorW[c];
     }
 
-    it.colW = need;
+    std::vector<float> need(cols);
+    bool scrollable = false;
+    if (sumPref <= cw) {
+        need = pref;
+        float extra = cw - sumPref;
+        float growSum = 0.f;
+        for (int c = 0; c < cols; ++c) growSum += std::max(0.f, nat[c] - pref[c]);
+        if (growSum > 0.f) {
+            float give = std::min(extra, growSum);
+            for (int c = 0; c < cols; ++c) {
+                float g = std::max(0.f, nat[c] - pref[c]);
+                need[c] += give * (g / growSum);
+            }
+            extra -= give;
+        }
+        if (extra > 0.f) {
+            for (auto& w : need) w += extra / (float)cols;
+        }
+    } else if (sumFloor <= cw) {
+        need = floorW;
+        float extra = cw - sumFloor;
+        float span = std::max(1.f, sumPref - sumFloor);
+        for (int c = 0; c < cols; ++c) {
+            need[c] += extra * (pref[c] - floorW[c]) / span;
+        }
+    } else {
+        scrollable = true;
+        for (int c = 0; c < cols; ++c) {
+            need[c] = std::clamp(pref[c], floorW[c], 240.f);
+        }
+    }
+
+    float total = 0.f;
+    for (auto w : need) total += w;
+    it.tableW = scrollable ? total : cw;
+    it.scrollBarH = scrollable ? 14.f : 0.f;
+
+    it.colW = std::move(need);
     it.colX.assign(cols, it.x);
     for (int c = 1; c < cols; ++c) it.colX[c] = it.colX[c - 1] + it.colW[c - 1];
 
@@ -171,7 +230,7 @@ Item layoutTable(App& app, const Block& b, float y, float cx, float cw) {
         it.rowH[r] = h + pad * 2.f;
         ry += it.rowH[r];
     }
-    it.h = ry - it.y + 1.f;
+    it.h = (ry - it.y + 1.f) + it.scrollBarH;
     return it;
 }
 
@@ -217,6 +276,68 @@ Item layoutBlock(App& app, const Block& b, float y, float cx, float cw) {
         it.h = drawH;
         it.imgPath = path;
         if (app.hasTab()) requestImage(app, path);
+        return it;
+    }
+
+    if (b.kind == BKind::Math) {
+        it.math = layoutMath(app, b.code, 18.f, true);
+        const float padX = 16.f, padY = 12.f;
+        float mw = it.math ? it.math->w : 0.f;
+        float mh = it.math ? (it.math->ascent + it.math->descent) : 24.f;
+        float availW = std::max(80.f, w - padX * 2.f);
+        float scale = 1.f;
+        if (mw > availW) scale = std::max(0.80f, availW / mw);
+        it.renderScale = scale;
+        float drawnW = mw * scale + padX * 2.f;
+        if (drawnW > w + 1.f) {
+            it.tableW = drawnW;
+            it.scrollBarH = 14.f;
+        } else {
+            it.tableW = w;
+            it.scrollBarH = 0.f;
+        }
+        it.x = x;
+        it.w = w;
+        it.h = std::max(40.f, mh * scale + padY * 2.f) + it.scrollBarH;
+        return it;
+    }
+
+    if (b.kind == BKind::Diagram) {
+        it.diagram = layoutDiagram(app, b.code, w);
+        if (it.diagram && it.diagram->valid) {
+            const float padX = 12.f, padY = 12.f;
+            float availW = std::max(80.f, w - padX * 2.f);
+            float scale = 1.f;
+            if (it.diagram->w > availW) scale = std::max(0.85f, availW / it.diagram->w);
+            it.renderScale = scale;
+            float drawnW = it.diagram->w * scale + padX * 2.f;
+            if (drawnW > w + 1.f) {
+                it.tableW = drawnW;
+                it.scrollBarH = 14.f;
+            } else {
+                it.tableW = w;
+                it.scrollBarH = 0.f;
+            }
+            it.x = x;
+            it.w = w;
+            it.h = std::max(56.f, it.diagram->h * scale + padY * 2.f) + it.scrollBarH;
+            return it;
+        }
+        // Fallback: render unrecognized diagram syntax as a code block
+        std::wstring code = b.code;
+        if (!code.empty() && code.back() == L'\n') code.pop_back();
+        std::vector<Run> codeRuns;
+        highlightCode(code, b.lang, codeRuns);
+        it.tl = makeLayout(app, codeRuns, app.fmtCode.get(), std::max(60.f, w - kCodePad * 2.f));
+        float h = layoutHeight(it.tl.get());
+        FLOAT lineHeight = 0.f, baseline = 0.f;
+        DWRITE_LINE_SPACING_METHOD method;
+        app.fmtCode->GetLineSpacing(&method, &lineHeight, &baseline);
+        it.codePadY = std::max(kCodePad, lineHeight * 0.7f);
+        if (!b.code.empty()) h = std::max(h, lineHeight);
+        it.h = h + it.codePadY * 2.f;
+        it.x = x;
+        it.w = w;
         return it;
     }
 
@@ -522,7 +643,7 @@ void layoutPreviewEditor(App& app) {
 
     auto* format = app.fmtBody.get();
     if (kind == BKind::Heading) format = app.fmtHead[std::clamp(level, 1, 6) - 1].get();
-    else if (kind == BKind::Code) format = app.fmtCode.get();
+    else if (kind == BKind::Code || kind == BKind::Math || kind == BKind::Diagram) format = app.fmtCode.get();
 
     const bool list = kind == BKind::Bullet || kind == BKind::Ordered;
     const bool hangingIndent = list || (base && base->quoteDepth > 0 && kind != BKind::Heading);
@@ -554,6 +675,8 @@ void layoutPreviewEditor(App& app) {
     edit.block = index;
     edit.replacesBlock = replaces;
     edit.prefixLength = prefix;
+    edit.compStart = 0;
+    edit.compLen = 0;
     edit.y = base ? base->y
            : (index < (int)layout.next ? layout.blockY[(size_t)index]
               : layout.contentH - (layout.next ? kMarginBottom : 0.f));
@@ -561,11 +684,38 @@ void layoutPreviewEditor(App& app) {
     if (base && kind == BKind::Code) {
         edit.x += kCodePad;
         if (!original->fenced) edit.y += base->codePadY;
+    } else if (base && (kind == BKind::Math || kind == BKind::Diagram)) {
+        edit.x += kCodePad;
+        edit.y += 10.f;
+    }
+
+    UINT32 compIns = 0;
+    bool hasComp = !app.findOpen && !app.imeComp.empty() &&
+                   tab.ed.caret.line >= tab.editFirst && tab.ed.caret.line <= tab.editLast;
+    if (hasComp) {
+        size_t rawOff = 0;
+        for (int line = tab.editFirst; line < tab.ed.caret.line; ++line)
+            rawOff += tab.ed.line(line).size() + 1;
+        rawOff += (size_t)std::clamp(tab.ed.caret.col, 0, (int)tab.ed.line(tab.ed.caret.line).size());
+        size_t ins = rawOff > prefix ? std::min(display.size(), rawOff - prefix) : 0;
+        compIns = (UINT32)ins;
+        display.insert(ins, app.imeComp);
+        const UINT32 rawIns = prefix + compIns;
+        const UINT32 compN = (UINT32)app.imeComp.size();
+        for (auto& style : styles) {
+            if (style.start >= rawIns) {
+                style.start += compN;
+            } else if (style.start + style.length > rawIns) {
+                style.length += compN;
+            }
+        }
+        edit.compStart = rawIns;
+        edit.compLen = compN;
     }
 
     // Always wrap naturally inside the preview column width so long paragraphs never stretch into one line.
     float textWidth = base ? (base->w + base->x - edit.x) : (width - (edit.x - left));
-    if (kind == BKind::Code) textWidth -= kCodePad;
+    if (kind == BKind::Code || kind == BKind::Math || kind == BKind::Diagram) textWidth -= kCodePad;
     if (kind == BKind::Rule || kind == BKind::Image) textWidth = width;
     textWidth = std::max(80.f, std::min(textWidth, app.contentRight() - 18.f - edit.x));
     edit.w = textWidth;
@@ -575,6 +725,11 @@ void layoutPreviewEditor(App& app) {
     if (edit.text) {
         edit.text->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         styleMarkdown(app, edit.text.get(), styles, prefix, (UINT32)display.size());
+        if (edit.compLen > 0) {
+            DWRITE_TEXT_RANGE compRange = {compIns, edit.compLen};
+            edit.text->SetUnderline(TRUE, compRange);
+            if (app.brText) edit.text->SetDrawingEffect(app.brText.get(), compRange);
+        }
     }
 
     FLOAT lineHeight = 0.f, baseline = 0.f;

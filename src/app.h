@@ -90,9 +90,19 @@ struct App {
     bool dragOutline = false;
     float dragOutlineStartX = 0.f;
     float dragOutlineStartW = 0.f;
+    int dragHScrollBlock = -1;
+    float dragHScrollGrab = 0.f;
+    int hoverHScrollBlock = -1;
+    int dragTab = -1;
+    bool draggingTab = false;
+    float dragTabGrabX = 0.f;
+    float dragTabStartX = 0.f;
+    float dragTabX = 0.f;
     bool selecting = false;
     bool closing = false;
     bool composing = false;
+    std::wstring imeComp;
+    int imeCompCursor = 0;
     bool caretOn = true;
     wchar_t pendingSurrogate = 0;
     int ncHover = 0;   // 1 minimise, 2 maximise, 3 close
@@ -129,9 +139,16 @@ void rememberReadingPosition(App& app, const Tab& tab);
 void syncEditorToPreview(App& app);
 void updatePreviewEditor(App& app, bool changed);
 void finishPreviewEdit(App& app);
+void exitPreviewInlineEdit(App& app);
 void startPreviewEdit(App& app, Pos pos, bool extend);
 bool previewMouseDown(App& app, float x, float y, bool extend);
 bool previewHitEditor(App& app, float x, float y, Pos& pos);
+bool previewHitPoint(App& app, float x, float y, Pos& pos);
+float itemHScrollOffset(const Tab& tab, const Item& it);
+bool previewHitHScrollBar(App& app, float x, float y, int& blockOut, float& thumbXOut,
+                          float& thumbWOut, float& trackXOut, float& trackWOut,
+                          float& maxScrollOut);
+bool previewScrollItemHorizAt(App& app, float x, float y, float dx);
 bool previewMoveVertical(App& app, int deltaRows, bool extend);
 int previewLinkAt(App& app, float x, float y);
 bool previewEditLinkAt(App& app, float x, float y, std::wstring* out = nullptr);

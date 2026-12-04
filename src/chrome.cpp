@@ -221,20 +221,19 @@ void drawHeader(App& app) {
 
     // Capsule Tabs
     const TabStrip strip = tabStrip(app);
-    for (int i = strip.first; i < strip.first + strip.count; ++i) {
-        D2D1_RECT_F r = tabRect(app, strip, i);
+    auto drawTabPill = [&](int i, D2D1_RECT_F r, bool floating) {
         bool sel = i == app.active;
         bool hotTab = i == app.hoverTab;
-        if (sel) {
+        if (sel || floating) {
             app.rt->FillRoundedRectangle({r, 9.f, 9.f}, app.brBg.get());
-            app.rt->DrawRoundedRectangle({r, 9.f, 9.f}, app.brBorder.get(), 1.f);
+            app.rt->DrawRoundedRectangle({r, 9.f, 9.f}, floating ? app.brFaint.get() : app.brBorder.get(), 1.f);
         } else if (hotTab) {
             app.rt->FillRoundedRectangle({r, 9.f, 9.f}, app.brSurface.get());
         }
 
         const bool dirty = app.tabs[(size_t)i].dirty;
         D2D1_RECT_F closeRc = tabCloseRect(r, sel);
-        const bool showClose = closeRc.right > closeRc.left && (sel || hotTab || app.hoverCloseTab == i);
+        const bool showClose = !floating && closeRc.right > closeRc.left && (sel || hotTab || app.hoverCloseTab == i);
 
         float titleLeft = r.left + 11.f;
         if (dirty) {
@@ -262,6 +261,14 @@ void drawHeader(App& app) {
             app.rt->DrawLine({cx - 3.2f, cy - 3.2f}, {cx + 3.2f, cy + 3.2f}, cb, 1.2f);
             app.rt->DrawLine({cx + 3.2f, cy - 3.2f}, {cx - 3.2f, cy + 3.2f}, cb, 1.2f);
         }
+    };
+    for (int i = strip.first; i < strip.first + strip.count; ++i) {
+        if (app.draggingTab && i == app.dragTab) continue;
+        drawTabPill(i, tabRect(app, strip, i), false);
+    }
+    if (app.draggingTab && app.dragTab >= strip.first && app.dragTab < strip.first + strip.count) {
+        float top = (app.tabStripH - kHeaderBtn) * 0.5f;
+        drawTabPill(app.dragTab, rect(app.dragTabX, top, app.dragTabX + strip.width, top + kHeaderBtn), true);
     }
 
     if (strip.add.right > strip.add.left) {
@@ -344,19 +351,36 @@ void drawFindPill(App& app) {
     app.rt->DrawRoundedRectangle({bar, 11.f, 11.f}, app.brFaint.get(), 1.f);
 
     D2D1_RECT_F in = findInputRect(app);
-    if (app.findQuery.empty()) {
+    const std::wstring comp = app.imeComp;
+    if (app.findQuery.empty() && comp.empty()) {
         app.rt->DrawText(L"查找…", 3, app.fmtStatus.get(), in, app.brFaint.get(),
                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    } else {
+    } else if (comp.empty()) {
         app.rt->DrawText(app.findQuery.c_str(), (UINT32)app.findQuery.size(), app.fmtStatus.get(),
                          in, app.brText.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    } else {
+        std::wstring combined = app.findQuery + comp;
+        ComPtr<IDWriteTextLayout> tl;
+        if (SUCCEEDED(app.dwrite->CreateTextLayout(combined.c_str(), (UINT32)combined.size(),
+                                                   app.fmtStatus.get(), std::max(20.f, in.right - in.left),
+                                                   in.bottom - in.top, tl.put()))) {
+            tl->SetUnderline(TRUE, {(UINT32)app.findQuery.size(), (UINT32)comp.size()});
+            app.rt->PushAxisAlignedClip(in, D2D1_ANTIALIAS_MODE_ALIASED);
+            app.rt->DrawTextLayout({in.left, in.top}, tl.get(), app.brText.get());
+            app.rt->PopAxisAlignedClip();
+        }
     }
 
     if (app.caretOn && GetFocus() == app.hwnd) {
         float cx = in.left;
-        if (!app.findQuery.empty()) {
+        std::wstring caretPrefix = app.findQuery;
+        if (!comp.empty()) {
+            int cur = std::clamp(app.imeCompCursor, 0, (int)comp.size());
+            caretPrefix += comp.substr(0, (size_t)cur);
+        }
+        if (!caretPrefix.empty()) {
             ComPtr<IDWriteTextLayout> tl;
-            if (SUCCEEDED(app.dwrite->CreateTextLayout(app.findQuery.c_str(), (UINT32)app.findQuery.size(),
+            if (SUCCEEDED(app.dwrite->CreateTextLayout(caretPrefix.c_str(), (UINT32)caretPrefix.size(),
                                                        app.fmtStatus.get(), 10000.f, 40.f, tl.put()))) {
                 DWRITE_TEXT_METRICS m = {};
                 tl->GetMetrics(&m);
@@ -432,6 +456,25 @@ D2D1_RECT_F capButton(const App& app, int index) {
 }
 
 }  // namespace
+
+D2D1_RECT_F tabRectAt(const App& app, int index) {
+    const TabStrip strip = tabStrip(app);
+    if (index < strip.first || index >= strip.first + strip.count) return {};
+    return tabRect(app, strip, index);
+}
+
+int tabDropTargetAt(const App& app, float dragLeftX, float* clampedLeftOut) {
+    const TabStrip strip = tabStrip(app);
+    if (strip.count <= 0) return -1;
+    const float minLeft = kTabsLeft;
+    const float maxLeft = kTabsLeft + (strip.count - 1) * (strip.width + kTabGap);
+    const float clamped = std::clamp(dragLeftX, minLeft, maxLeft);
+    if (clampedLeftOut) *clampedLeftOut = clamped;
+    const float step = strip.width + kTabGap;
+    int offset = (int)std::round((clamped - kTabsLeft) / std::max(1.f, step));
+    offset = std::clamp(offset, 0, strip.count - 1);
+    return strip.first + offset;
+}
 
 D2D1_RECT_F tabOverflowRect(const App& app) { return tabStrip(app).overflow; }
 D2D1_RECT_F captionMinRect(const App& app) { return capButton(app, 0); }

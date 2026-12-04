@@ -22,6 +22,7 @@ g++ -std=c++20 -O2 -mwindows -fno-exceptions -fno-rtti -ffunction-sections -fdat
     -Isrc -Ithird_party/md4c \
     src/main.cpp src/graphics.cpp src/layout.cpp src/doc.cpp src/editor.cpp src/files.cpp \
     src/images.cpp src/highlight.cpp src/chrome.cpp src/source.cpp src/preview.cpp src/translate.cpp \
+    src/math.cpp src/diagram.cpp \
     "$obj/md4c.o" "$obj/entity.o" "$obj/mdreader.res.o" \
     -o "${1:-build/MdReader.exe}" \
     -ld2d1 -ldwrite -limm32 -lwindowscodecs -lshlwapi -lwinhttp -lwinmm -lole32 -lcomdlg32 -lshell32 -ldwmapi -luxtheme -luuid -lgdi32 -luser32 \
