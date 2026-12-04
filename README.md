@@ -1,6 +1,6 @@
 # MdReader
 
-Windows 下的轻量原生 Markdown 阅读与编辑器。单个约 `1.6 MiB` 静态可执行文件，基于 Win32、Direct2D、DirectWrite 与 md4c，冷启动约 30 ms，无需任何运行库，解压即用。
+Windows 下的轻量原生 Markdown 阅读与编辑器。单个约 `1.9 MiB` 静态可执行文件，基于 Win32、Direct2D、DirectWrite 与 md4c，冷启动约 30 ms，无需任何运行库，解压即用。
 
 ![MdReader 浅色图文阅读实机截图](docs/screenshot.png)
 
