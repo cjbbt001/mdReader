@@ -1,85 +1,87 @@
+中文版：[README.zh-CN.md](README.zh-CN.md)
+
 # MdReader
 
-Windows 下的轻量原生 Markdown 阅读与编辑器。单个约 `1.9 MiB` 静态可执行文件，基于 Win32、Direct2D、DirectWrite 与 md4c，冷启动约 30 ms，无需任何运行库，解压即用。
+A lightweight native Markdown reader and editor for Windows. A single ~`1.9 MiB` static executable built on Win32, Direct2D, DirectWrite, and md4c, with a cold start of about 30 ms, no runtime libraries needed — unzip and run.
 
-![MdReader 浅色图文阅读实机截图](docs/screenshot.png)
+![MdReader light-mode reading screenshot](docs/screenshot.png)
 
-## 实机界面展示
+## Interface in Action
 
-> 坚持极简黑白灰层级、无多余按钮干扰：默认只保留 4 枚顶栏纯图标（预览/源码、明暗主题、悬浮格式栏 `Aa`、大纲面板），所有辅助控件按需浮现。
+> A minimal black-white-gray hierarchy with no distracting extra buttons: by default only 4 pure-icon buttons in the top bar (Preview/Source, light/dark theme, floating format bar `Aa`, outline panel); all auxiliary controls appear only when needed.
 
-| 浅色模式 · 悬浮格式栏 + 无框行内编辑 + 大纲 | 源码模式 · 等宽自动换行 + 行号 + 大纲联动 |
+| Light mode · floating format bar + borderless inline editing + outline | Source mode · monospace auto-wrap + line numbers + outline sync |
 | :---: | :---: |
-| ![悬浮格式栏、行内编辑与大纲](docs/outline.png) | ![源码模式（等宽 + 自动换行）](docs/source.png) |
+| ![Floating format bar, inline editing, and outline](docs/outline.png) | ![Source mode (monospace + auto-wrap)](docs/source.png) |
 
-![MdReader 深色模式、C# 代码语法高亮与大纲面板](docs/dark.png)
+![MdReader dark mode, C# syntax highlighting, and outline panel](docs/dark.png)
 
-## 内置划词翻译（有道词典 + 自动发音）
+## Built-in Selection Translation (Youdao Dictionary + Auto Pronunciation)
 
-内置独立轻量翻译模块，编译进单文件 `MdReader.exe`，不增加任何外部依赖，阅读英文技术文章时无需切屏查词：
+A built-in, standalone, lightweight translation module, compiled into the single-file `MdReader.exe` with no additional external dependencies, so you can look up words while reading English technical articles without switching away from the screen:
 
-- **零干扰触发**：仅在 **`Alt + 划词`**、**`Alt + 双击单词`** 或选中后按 **`Ctrl+Shift+T`** 时触发，完全不干扰日常选词、复制与行内编辑；预览模式与源码模式行为一致。
-- **查词弹出即发音**：单词自动展示美/英音标、低饱和度词性点缀色与精简中文释义，**卡片弹出时自动播放美音**，点击美/英音标胶囊可随时重播；内置 64 条内存缓存，二次查词零延迟。
-- **单词 / 长句自动分流**：单词展示词典详情卡片，选中多词或完整句子自动切换为极简译文卡片。
-- **状态栏一键启停**：不占用顶栏 4 枚图标，收敛在状态栏右侧 `● 译` 胶囊中，点击可一键开关插件并持久记忆状态。
-- **即看即走**：按 `Esc`、点击卡片外部、滚动页面或继续输入时自动隐藏；网络请求复用系统代理桥接，支持加载骨架态与超时一键重试。
+- **Zero-interference triggering**: only triggered by **`Alt + text selection`**, **`Alt + double-click a word`**, or pressing **`Ctrl+Shift+T`** after selecting — never interfering with everyday text selection, copying, or inline editing; Preview and Source modes behave identically.
+- **Pronunciation plays as soon as the lookup pops up**: words automatically show US/UK phonetics, low-saturation part-of-speech accent colors, and concise Chinese definitions, **with US pronunciation auto-played when the card pops up**; click the US/UK phonetic capsule to replay anytime; a built-in 64-entry in-memory cache makes repeat lookups instant.
+- **Automatic routing for words vs. long sentences**: words show a dictionary detail card; selecting multiple words or a complete sentence automatically switches to a minimal translation card.
+- **One-click toggle in the status bar**: takes up none of the 4 top-bar icon slots — it lives in the `● 译` capsule on the right of the status bar; click to toggle the plugin on/off, and the state is persisted.
+- **Look and go**: press `Esc`, click outside the card, scroll the page, or keep typing to dismiss it automatically; network requests reuse the system proxy bridge, with loading skeleton states and one-click retry on timeout.
 
-| 深色模式 · 单词查词与自动发音（实机截图） | 浅色模式 · 长句翻译与状态栏轻量开关（实机截图） |
+| Dark mode · word lookup with auto pronunciation (live screenshot) | Light mode · sentence translation and lightweight plugin toggle in the status bar (live screenshot) |
 | :---: | :---: |
-| ![划词翻译单词卡片实机截图](docs/translate-word.png) | ![划词翻译长句卡片与插件开关实机截图](docs/translate-sentence.png) |
+| ![Word lookup card, live screenshot](docs/translate-word.png) | ![Sentence translation card and plugin toggle, live screenshot](docs/translate-sentence.png) |
 
-## 核心特性
+## Core Features
 
-- **读的时候干净，改的时候顺手**：拖入文件即可阅读；预览模式支持跨段多行划选，直接点进任意段落即可无框行内编辑，中文输入法光标处实时内嵌显示拼音，按 `Esc` 或点击别处恢复排版。
-- **双模式共享编辑体验**：按 `Ctrl+E` 在预览与源码模式间无缝切换，共享同一撤销/重做栈与选区定位；支持单行多标签拖拽排序与溢出菜单。
-- **完整的日常 Markdown**：支持标题、列表、任务复选框、引用、表格（超宽自动水平滚动条）、LaTeX 行内/块级公式渲染、Mermaid 原生图表渲染、代码块彩色语法高亮、页内锚点与相对链接跳转（行内编辑与源码模式支持 `Ctrl + 点击` 跳转链接）。
-- **本地与网络图片支持**：支持 WinHTTP + 系统代理桥接异步加载远程图片与 WIC 内存解码（含 WebP）；粘贴、拖入或点选的本地图片自动归档到同级 `<文档名>.assets/` 目录（未保存草稿先暂存，保存时自动迁移）。
-- **外部改动热刷新与阅读记忆**：文件被外部修改内容或重命名后约 1 秒内自动刷新并保持阅读位置；就地保存不移动桌面图标，自动记忆上次打开文档、滚动锚点、主题与插件开关。
+- **Clean when reading, smooth when editing**: drag a file in to read; Preview mode supports multi-line selection across paragraphs — click into any paragraph for borderless inline editing, with IME pinyin shown inline at the cursor in real time for Chinese input; press `Esc` or click elsewhere to restore the layout.
+- **One editing experience across two modes**: press `Ctrl+E` to switch seamlessly between Preview and Source modes, sharing the same undo/redo stack and selection position; supports drag-to-reorder single-row multi-tabs and an overflow menu.
+- **Complete everyday Markdown**: supports headings, lists, task checkboxes, blockquotes, tables (extra-wide tables get an automatic horizontal scrollbar), LaTeX inline/block formula rendering, native Mermaid diagram rendering, color syntax highlighting for code blocks, in-page anchors, and relative link navigation (inline editing and Source mode support `Ctrl + Click` to follow links).
+- **Local and remote image support**: supports async loading of remote images via WinHTTP + system proxy bridge, and WIC in-memory decoding (including WebP); pasted, dragged, or selected local images are automatically archived into a sibling `<document name>.assets/` folder (unsaved drafts are staged temporarily and moved automatically on save).
+- **Hot reload on external changes, plus reading memory**: when a file's contents are modified externally or it is renamed, the view refreshes automatically within about 1 second while keeping your reading position; saving in place doesn't move desktop icons, and the app automatically remembers the last opened document, scroll anchor, theme, and plugin toggle state.
 
-## UI 设计规范（Figma）
+## UI Design Spec (Figma)
 
-MdReader 的界面与内置划词翻译组件均在 Figma 中按统一的极简黑白灰体系与 4px/8px 栅格完成设计，再由 Direct2D/DirectWrite 原生像素级还原：
+MdReader's interface and its built-in selection-translation components were designed in Figma under a unified minimal black-white-gray system and a 4px/8px grid, then reproduced pixel-for-pixel natively with Direct2D/DirectWrite:
 
-| 极简黑白灰设计体系与顶栏规范 | 划词翻译组件状态与词性低饱和色板 |
+| Minimal black-white-gray design system and top-bar spec | Selection-translation component states and low-saturation part-of-speech palette |
 | :---: | :---: |
-| ![MdReader 设计规范](docs/figma-design-system.png) | ![划词翻译组件状态与规范](docs/figma-translate-spec.png) |
+| ![MdReader design spec](docs/figma-design-system.png) | ![Translation component states and spec](docs/figma-translate-spec.png) |
 
-## 下载与使用
+## Download & Use
 
-前往 [GitHub Releases](https://github.com/cjbbt001/mdReader/releases) 下载压缩包，解压后直接运行 `MdReader.exe`。
+Go to [GitHub Releases](https://github.com/cjbbt001/mdReader/releases) to download the archive, unzip it, and run `MdReader.exe` directly.
 
-常用命令行参数：
+Common command-line arguments:
 
 ```powershell
-MdReader.exe path\to\file.md     # 直接打开指定文件
-MdReader.exe --dark / --light    # 指定深色或浅色主题
-MdReader.exe --register          # 注册为 .md 可选打开方式（--unregister 移除）
+MdReader.exe path\to\file.md     # Open a specific file directly
+MdReader.exe --dark / --light    # Specify dark or light theme
+MdReader.exe --register          # Register as an optional opener for .md (--unregister removes it)
 ```
 
-## 快捷键
+## Shortcuts
 
-| 快捷键 | 功能 | 快捷键 | 功能 |
+| Shortcut | Function | Shortcut | Function |
 | --- | --- | --- | --- |
-| `Ctrl+N` | 新建标签 | `Ctrl+Tab` | 切换标签 |
-| `Ctrl+O` / `Ctrl+S` | 打开 / 保存 | `Ctrl+E` | 预览 / 源码切换 |
-| `Ctrl+J` | 打开 / 收起大纲 | `Ctrl+F` | 页内查找（`F3` / `Shift+F3` 跳转） |
-| `Ctrl+B` / `Ctrl+I` | 加粗 / 斜体 | `Ctrl+K` | 插入链接 |
-| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 | `Esc` | 关闭翻译浮窗 / 退出行内编辑或查找 |
-| `Alt + 划词 / 双击` | 呼出划词翻译并自动发音 | `Ctrl+Shift+T` | 翻译当前选区（或光标所在单词） |
+| `Ctrl+N` | New tab | `Ctrl+Tab` | Switch tabs |
+| `Ctrl+O` / `Ctrl+S` | Open / Save | `Ctrl+E` | Preview / Source toggle |
+| `Ctrl+J` | Toggle outline | `Ctrl+F` | Find in page (`F3` / `Shift+F3` to jump) |
+| `Ctrl+B` / `Ctrl+I` | Bold / Italic | `Ctrl+K` | Insert link |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo | `Esc` | Close translation popup / exit inline editing or find |
+| `Alt + select / double-click` | Open selection translation with auto pronunciation | `Ctrl+Shift+T` | Translate current selection (or word at cursor) |
 
-## 从源码构建
+## Build from Source
 
-使用 MinGW-w64（或便携版 `w64devkit`）：
+Using MinGW-w64 (or the portable `w64devkit`):
 
 ```sh
 sh build.sh
 ```
 
-或使用 Visual Studio 2022 + CMake：
+Or using Visual Studio 2022 + CMake:
 
 ```powershell
 cmake -S . -B build/msvc -G "Visual Studio 17 2022" -A x64
 cmake --build build/msvc --config Release
 ```
 
-说明：网络请求仅在文档包含远程图片或主动触发划词翻译时按需发起；Markdown 解析基于 [md4c](https://github.com/mity/md4c)（MIT 许可），划词翻译与发音使用有道词典免费接口。
+Note: network requests are only made on demand — when a document contains remote images or when selection translation is actively triggered. Markdown parsing is based on [md4c](https://github.com/mity/md4c) (MIT license); selection translation and pronunciation use the free Youdao Dictionary API.
