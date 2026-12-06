@@ -408,10 +408,32 @@ void drawFindPill(App& app) {
     }
 }
 
+D2D1_RECT_F diskChangePillRect(const App& app) {
+    if (!app.hasTab() || !app.tab().diskChanged || app.tab().diskChangeDismissed || app.vw < 420.f)
+        return {};
+    float y = app.vh - app.statusH;
+    float right = app.vw - 122.f;
+    return rect(right - 144.f, y + 3.f, right, app.vh - 3.f);
+}
+
+D2D1_RECT_F diskChangeReloadRect(const App& app) {
+    D2D1_RECT_F pr = diskChangePillRect(app);
+    if (pr.right <= pr.left) return {};
+    return rect(pr.left, pr.top, pr.right - 22.f, pr.bottom);
+}
+
+D2D1_RECT_F diskChangeDismissRect(const App& app) {
+    D2D1_RECT_F pr = diskChangePillRect(app);
+    if (pr.right <= pr.left) return {};
+    return rect(pr.right - 22.f, pr.top, pr.right, pr.bottom);
+}
+
 void drawStatus(App& app) {
     float y = app.vh - app.statusH;
     D2D1_RECT_F row = rect(0.f, y, app.vw, app.vh);
     app.rt->FillRectangle(row, app.brShell.get());
+
+    const D2D1_RECT_F diskPill = diskChangePillRect(app);
 
     std::wstring left;
     if (app.hasTab()) {
@@ -425,21 +447,49 @@ void drawStatus(App& app) {
                      (int)t.doc.blocks.size(), t.charCount);
         }
         left = buf;
-        if (t.diskChanged) left += L"      外部已更改";
+        if (t.diskChanged && diskPill.right <= diskPill.left) left += L"      外部已更改";
     }
 
     float leftMax = std::min(app.vw * 0.42f, 340.f);
     app.rt->DrawText(left.c_str(), (UINT32)left.size(), app.fmtStatus.get(),
                      rect(14.f, y, leftMax, app.vh), app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
-    if (!app.hoverLink.empty() && app.vw > 520.f) {
+    float midRight = (diskPill.right > diskPill.left) ? (diskPill.left - 10.f) : (app.vw - 128.f);
+    if (!app.hoverLink.empty() && midRight > leftMax + 40.f) {
         app.rt->DrawText(app.hoverLink.c_str(), (UINT32)app.hoverLink.size(), app.fmtStatusMid.get(),
-                         rect(leftMax + 12.f, y, app.vw - 128.f, app.vh),
+                         rect(leftMax + 12.f, y, midRight, app.vh),
                          app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    } else if (app.hasTab() && !app.tab().path.empty() && app.vw > 520.f) {
+    } else if (app.hasTab() && !app.tab().path.empty() && midRight > leftMax + 40.f) {
         app.rt->DrawText(app.tab().path.c_str(), (UINT32)app.tab().path.size(), app.fmtStatusMid.get(),
-                         rect(leftMax + 12.f, y, app.vw - 128.f, app.vh),
+                         rect(leftMax + 12.f, y, midRight, app.vh),
                          app.brFaint.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    if (diskPill.right > diskPill.left) {
+        D2D1_RECT_F reloadRc = diskChangeReloadRect(app);
+        D2D1_RECT_F dismissRc = diskChangeDismissRect(app);
+        app.rt->FillRoundedRectangle({diskPill, 6.f, 6.f}, app.brSurface.get());
+        if (app.hoverBtn == 16)
+            app.rt->FillRoundedRectangle({reloadRc, 6.f, 6.f}, app.brSurfaceStrong.get());
+        else if (app.hoverBtn == 17)
+            app.rt->FillRoundedRectangle({dismissRc, 6.f, 6.f}, app.brSurfaceStrong.get());
+        app.rt->DrawRoundedRectangle({diskPill, 6.f, 6.f}, app.brBorder.get(), 1.f);
+        app.rt->DrawLine({dismissRc.left, diskPill.top + 4.f}, {dismissRc.left, diskPill.bottom - 4.f},
+                         app.brBorder.get(), 1.f);
+
+        ComPtr<ID2D1SolidColorBrush> dotBr;
+        if (SUCCEEDED(app.rt->CreateSolidColorBrush(
+                app.themeDark ? rgb(0xF5A623) : rgb(0xD97706), dotBr.put()))) {
+            float cy = (diskPill.top + diskPill.bottom) * 0.5f;
+            app.rt->FillEllipse({{diskPill.left + 10.f, cy}, 3.f, 3.f}, dotBr.get());
+        }
+
+        app.rt->DrawText(L"外部已更改 · 重载", 9, app.fmtStatusMid.get(),
+                         rect(diskPill.left + 14.f, diskPill.top, reloadRc.right - 2.f, diskPill.bottom),
+                         app.brText.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        app.rt->DrawText(L"\u00d7", 1, app.fmtStatusMid.get(), dismissRc,
+                         app.hoverBtn == 17 ? app.brText.get() : app.brMuted.get(),
+                         D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     translateDrawStatusPill(app);
@@ -527,6 +577,8 @@ int chromeHoverButtonAt(const App& app, float x, float y) {
                 if (inRect(btns[i], x, y)) return 5 + i;
         }
     }
+    if (inRect(diskChangeReloadRect(app), x, y)) return 16;
+    if (inRect(diskChangeDismissRect(app), x, y)) return 17;
     return -1;
 }
 
@@ -569,6 +621,8 @@ ChromeHit chromeHitTest(const App& app, float x, float y) {
                 if (inRect(btns[i], x, y)) return {kFloatActions[i], -1, 5 + i};
         }
     }
+    if (inRect(diskChangeReloadRect(app), x, y)) return {ChromeAction::ReloadFile, -1, 16};
+    if (inRect(diskChangeDismissRect(app), x, y)) return {ChromeAction::DismissDiskChange, -1, 17};
     return {};
 }
 

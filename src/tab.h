@@ -108,6 +108,8 @@ struct Tab {
     std::wstring draftImgDir;
     FileStamp fileStamp;
     bool diskChanged = false;
+    bool diskChangeDismissed = false;
+    FileStamp ignoredDiskStamp;
     bool dirty = false;
     bool utf8Bom = false;
     LineEnding lineEnding = LineEnding::LF;

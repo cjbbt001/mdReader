@@ -127,6 +127,8 @@ void checkExternalFile(App& app, int index) {
                 disk->size == tab.fileStamp.size) {
                 tab.fileStamp = *disk;
                 tab.diskChanged = false;
+                tab.diskChangeDismissed = false;
+                tab.ignoredDiskStamp = {};
                 InvalidateRect(app.hwnd, nullptr, FALSE);
                 return;
             }
@@ -134,6 +136,13 @@ void checkExternalFile(App& app, int index) {
     }
 
     const bool changed = *disk != tab.fileStamp;
+    if (!changed) {
+        tab.diskChangeDismissed = false;
+        tab.ignoredDiskStamp = {};
+    } else if (tab.diskChangeDismissed && *disk != tab.ignoredDiskStamp) {
+        tab.diskChangeDismissed = false;
+        tab.ignoredDiskStamp = {};
+    }
     if (changed != tab.diskChanged || pathUpdated) {
         tab.diskChanged = changed;
         if (index == app.active || pathUpdated) InvalidateRect(app.hwnd, nullptr, FALSE);
@@ -148,6 +157,8 @@ void checkExternalFile(App& app, int index) {
     setEncoding(tab, text, bom);
     tab.fileStamp = loaded;
     tab.diskChanged = false;
+    tab.diskChangeDismissed = false;
+    tab.ignoredDiskStamp = {};
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
@@ -557,6 +568,34 @@ void toggleTheme(App& app) {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
+void reloadCurrentTab(App& app) {
+    if (!app.hasTab()) return;
+    Tab& t = app.tab();
+    if (t.path.empty()) return;
+    if (t.dirty) {
+        const int ans = MessageBoxW(
+            app.hwnd,
+            L"当前文档有未保存的修改，重新加载将丢弃这些更改。\n\n是否从磁盘重新加载？",
+            L"MdReader",
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+        if (ans != IDYES) return;
+    }
+    std::wstring text;
+    bool bom = false;
+    FileStamp loaded;
+    if (!readDocument(t.path, text, bom, loaded)) {
+        MessageBoxW(app.hwnd, L"无法读取磁盘文件。", L"MdReader", MB_ICONWARNING);
+        return;
+    }
+    if (t.dirty || documentText(t) != (bom ? L"\uFEFF" + text : text))
+        reloadTabFromDisk(app, app.active, text);
+    setEncoding(t, text, bom);
+    t.fileStamp = loaded;
+    t.dirty = t.diskChanged = t.ed.modified = t.diskChangeDismissed = false;
+    t.ignoredDiskStamp = {};
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
 void handleChrome(App& app, ChromeAction a, int index) {
     switch (a) {
     case ChromeAction::NewTab: newTab(app, L"", L""); break;
@@ -590,6 +629,15 @@ void handleChrome(App& app, ChromeAction a, int index) {
     case ChromeAction::FindNext: findNext(app, 1); break;
     case ChromeAction::FindPrev: findNext(app, -1); break;
     case ChromeAction::CloseFind: findClose(app); break;
+    case ChromeAction::ReloadFile: reloadCurrentTab(app); break;
+    case ChromeAction::DismissDiskChange:
+        if (app.hasTab()) {
+            Tab& t = app.tab();
+            t.diskChangeDismissed = true;
+            if (auto disk = fileStamp(t.path)) t.ignoredDiskStamp = *disk;
+            InvalidateRect(app.hwnd, nullptr, FALSE);
+        }
+        break;
     case ChromeAction::Open: {
         wchar_t buf[1024] = L"";
         OPENFILENAMEW ofn = {};
@@ -664,6 +712,10 @@ void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift) {
     }
 
     if (vk == VK_F3) { findNext(app, shift ? -1 : 1); return; }
+    if (vk == VK_F4 && !ctrl && !shift && (GetKeyState(VK_MENU) & 0x8000) == 0) {
+        reloadCurrentTab(app);
+        return;
+    }
 
     if (ctrl) {
         if (shift && vk == 'T') {
@@ -857,7 +909,8 @@ bool saveTab(App& app) {
         MessageBoxW(app.hwnd, L"保存失败", L"MdReader", MB_ICONWARNING);
         return false;
     }
-    t.dirty = t.diskChanged = t.ed.modified = false;
+    t.dirty = t.diskChanged = t.ed.modified = t.diskChangeDismissed = false;
+    t.ignoredDiskStamp = {};
     InvalidateRect(app.hwnd, nullptr, FALSE);
     return true;
 }
@@ -884,7 +937,8 @@ bool saveTabAs(App& app) {
     t.path = buf;
     t.name = fileNameOf(buf);
     app.lastFile = t.path;
-    t.dirty = t.diskChanged = t.ed.modified = false;
+    t.dirty = t.diskChanged = t.ed.modified = t.diskChangeDismissed = false;
+    t.ignoredDiskStamp = {};
     if (t.mode == Mode::Preview) reflowAnchor(app);
     else srcSyncLayout(app);
     InvalidateRect(app.hwnd, nullptr, FALSE);
@@ -1602,7 +1656,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_SIZEWE));
                 return TRUE;
             }
-            if (translateHoverInteractive(*app, x, y)) {
+            if (translateHoverInteractive(*app, x, y) || chromeHoverButtonAt(*app, x, y) >= 16) {
                 SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_HAND));
                 return TRUE;
             }

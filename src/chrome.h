@@ -26,6 +26,8 @@ enum class ChromeAction {
     FindNext,
     FindPrev,
     CloseFind,
+    ReloadFile,
+    DismissDiskChange,
 };
 
 struct ChromeHit {
