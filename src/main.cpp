@@ -2067,7 +2067,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
-        TranslateMessage(&m);
+        // Some keyboard layouts produce printable characters for zoom shortcuts.
+        const bool zoomKey = m.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000)
+            && !(GetKeyState(VK_MENU) & 0x8000)
+            && (m.wParam == VK_OEM_PLUS || m.wParam == VK_ADD || m.wParam == VK_OEM_MINUS
+                || m.wParam == VK_SUBTRACT || m.wParam == '0' || m.wParam == VK_NUMPAD0);
+        if (!zoomKey) TranslateMessage(&m);
         DispatchMessageW(&m);
     }
     if (mutex) CloseHandle(mutex);

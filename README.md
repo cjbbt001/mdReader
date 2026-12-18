@@ -8,11 +8,11 @@ A lightweight native Markdown reader and editor for Windows. A single ~`1.9 MiB`
 
 ## Interface in Action
 
-> A minimal black-white-gray hierarchy with no distracting extra buttons: by default only 4 pure-icon buttons in the top bar (Preview/Source, light/dark theme, floating format bar `Aa`, outline panel); all auxiliary controls appear only when needed.
+> A minimal black-white-gray hierarchy with no distracting extra buttons: by default only 4 pure-icon buttons in the top bar (Preview/Source, light/dark theme, font zoom `Aa`, outline panel); all auxiliary controls appear only when needed.
 
-| Light mode · floating format bar + borderless inline editing + outline | Source mode · monospace auto-wrap + line numbers + outline sync |
+| Light mode · borderless inline editing + outline | Source mode · monospace auto-wrap + line numbers + outline sync |
 | :---: | :---: |
-| ![Floating format bar, inline editing, and outline](docs/outline.png) | ![Source mode (monospace + auto-wrap)](docs/source.png) |
+| ![Inline editing and outline](docs/outline.png) | ![Source mode (monospace + auto-wrap)](docs/source.png) |
 
 ![MdReader dark mode, C# syntax highlighting, and outline panel](docs/dark.png)
 
@@ -66,6 +66,7 @@ MdReader.exe --register          # Register as an optional opener for .md (--unr
 | `Ctrl+O` / `Ctrl+S` | Open / Save | `Ctrl+E` | Preview / Source toggle |
 | `Ctrl+J` | Toggle outline | `Ctrl+F` | Find in page (`F3` / `Shift+F3` to jump) |
 | `Ctrl+B` / `Ctrl+I` | Bold / Italic | `Ctrl+K` | Insert link |
+| `Ctrl+Wheel` / `Ctrl++` / `Ctrl+-` | Zoom text (70%–200%, saved across sessions) | `Ctrl+0` | Reset to 100% |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo | `Esc` | Close translation popup / exit inline editing or find |
 | `Alt + select / double-click` | Open selection translation with auto pronunciation | `Ctrl+Shift+T` | Translate current selection (or word at cursor) |
 
