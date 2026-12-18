@@ -717,7 +717,7 @@ D2D1_RECT_F placePopover(const App& app, float w, float h) {
     float x = std::clamp(anchor.left, minX, maxX);
 
     constexpr float kGap = 12.f;
-    float minY = bounds.top + app.toolbarInset() + 10.f;
+    float minY = bounds.top + 10.f;
     float maxY = std::max(minY, bounds.bottom - 10.f - h);
     float y = anchor.top - kGap - h;
     if (y < minY) {

@@ -404,32 +404,6 @@ void migrateDraftImages(Tab& tab, const std::wstring& destDocPath) {
     }
 }
 
-void pickAndInsertImages(App& app) {
-    std::vector<wchar_t> buf(32768, L'\0');
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = app.hwnd;
-    ofn.lpstrFilter = L"图片文件\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.tif;*.tiff\0所有文件\0*.*\0";
-    ofn.lpstrFile = buf.data();
-    ofn.nMaxFile = (DWORD)buf.size();
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&ofn)) return;
-
-    const wchar_t* p = buf.data();
-    std::wstring first = p;
-    p += first.size() + 1;
-    if (*p == L'\0') {
-        insertImageFile(app, first);
-    } else {
-        if (!first.empty() && first.back() != L'\\') first += L'\\';
-        while (*p) {
-            std::wstring name = p;
-            insertImageFile(app, first + name);
-            p += name.size() + 1;
-        }
-    }
-}
-
 bool pasteImageFiles(App& app) {
     if (!OpenClipboard(app.hwnd)) return false;
     HANDLE h = GetClipboardData(CF_HDROP);
@@ -515,7 +489,7 @@ void positionIme(App& app) {
     if (!app.hasTab()) return;
     HIMC imc = ImmGetContext(app.hwnd);
     if (!imc) return;
-    float x = app.contentLeft(), y = app.contentTop(), height = srcLineHeight();
+    float x = app.contentLeft(), y = app.contentTop(), height = app.sourceLineHeight();
     if (app.findOpen) {
         const auto in = findInputRect(app);
         x = in.left;
@@ -624,7 +598,25 @@ void handleChrome(App& app, ChromeAction a, int index) {
     case ChromeAction::SelectTab: selectTab(app, index); break;
     case ChromeAction::Outline: toggleOutline(app); break;
     case ChromeAction::ToggleMode: toggleMode(app); break;
-    case ChromeAction::ToggleToolbar: toggleToolbar(app); break;
+    case ChromeAction::FontSize: {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) break;
+        const auto label = L"字号  " + std::to_wstring(app.zoom) + L"%";
+        AppendMenuW(menu, MF_GRAYED, 0, label.c_str());
+        AppendMenuW(menu, app.zoom == App::maxZoom ? MF_GRAYED : MF_STRING, 1, L"放大\tCtrl++");
+        AppendMenuW(menu, app.zoom == App::minZoom ? MF_GRAYED : MF_STRING, 2, L"缩小\tCtrl+-");
+        AppendMenuW(menu, MF_STRING, 3, L"恢复默认\tCtrl+0");
+        const auto bounds = fontButtonRect(app);
+        POINT pt = {(LONG)(bounds.right * app.dpi / 96.f), (LONG)(bounds.bottom * app.dpi / 96.f)};
+        ClientToScreen(app.hwnd, &pt);
+        const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN,
+                                        pt.x, pt.y, 0, app.hwnd, nullptr);
+        DestroyMenu(menu);
+        if (cmd == 1) setZoom(app, app.zoom + App::zoomStep);
+        if (cmd == 2) setZoom(app, app.zoom - App::zoomStep);
+        if (cmd == 3) setZoom(app, 100);
+        break;
+    }
     case ChromeAction::ToggleTheme: toggleTheme(app); break;
     case ChromeAction::FindNext: findNext(app, 1); break;
     case ChromeAction::FindPrev: findNext(app, -1); break;
@@ -651,7 +643,6 @@ void handleChrome(App& app, ChromeAction a, int index) {
         break;
     }
     default:
-        applyFormat(app, (int)a);
         break;
     }
 }
@@ -698,6 +689,13 @@ bool selectWordAtCaret(App& app) {
 }
 
 void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift) {
+    if (ctrl && !(GetKeyState(VK_MENU) & 0x8000)) {
+        switch (vk) {
+        case VK_OEM_PLUS: case VK_ADD: setZoom(app, app.zoom + App::zoomStep); return;
+        case VK_OEM_MINUS: case VK_SUBTRACT: setZoom(app, app.zoom - App::zoomStep); return;
+        case '0': case VK_NUMPAD0: setZoom(app, 100); return;
+        }
+    }
     if (vk == VK_ESCAPE && translateHasOverlay(app)) {
         translateDismissAll(app);
         return;
@@ -732,9 +730,16 @@ void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift) {
         case 'E': toggleMode(app); return;
         case 'J': toggleOutline(app); return;
         case 'F': findOpenBar(app); return;
-        case 'B': applyFormat(app, (int)ChromeAction::Bold); return;
-        case 'I': applyFormat(app, (int)ChromeAction::Italic); return;
-        case 'K': applyFormat(app, (int)ChromeAction::Link); return;
+        case 'B': case 'I': case 'K': {
+            if (!app.hasTab()) return;
+            prepareEditor(app);
+            auto& ed = app.tab().ed;
+            if (vk == 'B') ed.wrapSelection(L"**", L"**");
+            else if (vk == 'I') ed.wrapSelection(L"*", L"*");
+            else ed.wrapSelection(L"[", L"](https://)");
+            updatePreviewEditor(app, true);
+            return;
+        }
         case 'Z': edUndo(app); return;
         case 'Y': edRedo(app); return;
         case 'A': if (app.hasTab()) edSelectAll(app); return;
@@ -1103,7 +1108,7 @@ void edKey(App& app, WPARAM vk, bool ctrl, bool shift) {
         break;
     case VK_PRIOR:
     case VK_NEXT: {
-        int step = std::max(1, (int)std::floor(app.viewH() / srcLineHeight()) - 2);
+        int step = std::max(1, (int)std::floor(app.viewH() / app.sourceLineHeight()) - 2);
         moveVert(vk == VK_NEXT ? step : -step);
         break;
     }
@@ -1143,34 +1148,6 @@ void edKey(App& app, WPARAM vk, bool ctrl, bool shift) {
         break;
     }
     updatePreviewEditor(app, changed);
-}
-
-void applyFormat(App& app, int action) {
-    if (!app.hasTab()) return;
-    prepareEditor(app);
-    Editor& ed = app.tab().ed;
-    switch ((ChromeAction)action) {
-    case ChromeAction::Bold: ed.wrapSelection(L"**", L"**"); break;
-    case ChromeAction::Italic: ed.wrapSelection(L"*", L"*"); break;
-    case ChromeAction::Strike: ed.wrapSelection(L"~~", L"~~"); break;
-    case ChromeAction::Code: {
-        Pos a, b;
-        ed.selRange(&a, &b);
-        bool fenced = (a.line != b.line) || ed.line(ed.caret.line).empty();
-        if (fenced) ed.wrapSelection(L"```\n", L"\n```");
-        else ed.wrapSelection(L"`", L"`");
-        break;
-    }
-    case ChromeAction::H1: ed.prefixLines(L"# "); break;
-    case ChromeAction::H2: ed.prefixLines(L"## "); break;
-    case ChromeAction::H3: ed.prefixLines(L"### "); break;
-    case ChromeAction::List: ed.prefixLines(L"- "); break;
-    case ChromeAction::Quote: ed.prefixLines(L"> "); break;
-    case ChromeAction::Link: ed.wrapSelection(L"[", L"](https://)"); break;
-    case ChromeAction::Image: pickAndInsertImages(app); return;
-    default: return;
-    }
-    updatePreviewEditor(app, true);
 }
 
 void findRefresh(App& app) {
@@ -1282,8 +1259,9 @@ void loadState(App& app) {
             float w = 0.f;
             if (sscanf_s(line.c_str() + 9, "%f", &w) == 1 && std::isfinite(w))
                 app.outlineW = std::clamp(w, App::kOutlineMinW, App::kOutlineMaxW);
-        } else if (line.rfind("toolbar=", 0) == 0) {
-            app.showToolbar = line.size() > 8 && line[8] == '1';
+        } else if (line.rfind("zoom=", 0) == 0) {
+            int zoom;
+            if (std::istringstream(line.substr(5)) >> zoom) setZoom(app, zoom);
         } else if (line.rfind("translate=", 0) == 0) {
             app.translate.enabled = line.size() > 10 && line[10] == '1';
         } else if (line.rfind("theme=", 0) == 0 && app.forceTheme == 0) {
@@ -1315,7 +1293,7 @@ void saveState(App& app) {
       << (rc.bottom - rc.top) << "\n";
     f << "outline=" << (app.showOutline ? 1 : 0) << "\n";
     f << "outlineW=" << (int)std::round(app.outlineW) << "\n";
-    f << "toolbar=" << (app.showToolbar ? 1 : 0) << "\n";
+    f << "zoom=" << app.zoom << "\n";
     f << "translate=" << (app.translate.enabled ? 1 : 0) << "\n";
     f << "theme=" << (app.themeDark ? "dark" : "light") << "\n";
     f << "last=" << std::quoted(app.lastFile) << '\n';
@@ -1569,7 +1547,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (app->findOpen && hitRect(findBarRect(*app), x, y)) return 0;
-        if (app->showToolbar && hitRect(floatingToolbarRect(*app), x, y)) return 0;
         if (y < app->cardTop() || y > app->cardBottom()) {
             if (app->hasTab()) finishPreviewEdit(*app);
             return 0;
@@ -1817,6 +1794,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_MOUSEWHEEL:
+        if (wp & MK_CONTROL) {
+            app->zoomWheel += GET_WHEEL_DELTA_WPARAM(wp);
+            const int steps = app->zoomWheel / WHEEL_DELTA;
+            app->zoomWheel %= WHEEL_DELTA;
+            if (steps) setZoom(*app, app->zoom + steps * App::zoomStep);
+            return 0;
+        }
         translateDismissAll(*app);
         if (app->hasTab()) {
             POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -1835,7 +1819,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             UINT lines = 3;
             SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
             if (lines == 0) lines = 3;
-            float dy = -(float)delta / 120.f * (float)lines * 22.f;
+            float dy = -(float)delta / 120.f * (float)lines * app->sourceLineHeight();
             if (app->tab().mode == Mode::Source) srcScrollBy(*app, dy);
             else scrollTo(*app, app->tab().scrollY + dy);
         }

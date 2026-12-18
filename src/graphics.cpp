@@ -202,9 +202,9 @@ void drawMarker(App& app, const Item& it) {
         return;
     }
 
-    const float markerWidth = std::max(19.f, 9.f * (float)it.marker.size());
-    D2D1_RECT_F rc = rect(it.x - 7.f - markerWidth, it.y + it.baseline - 20.f,
-                          it.x - 7.f, it.y + it.baseline + 6.f);
+    const float markerWidth = std::max(19.f, 9.f * app.fontScale() * (float)it.marker.size());
+    D2D1_RECT_F rc = rect(it.x - 7.f - markerWidth, it.y + it.baseline - 20.f * app.fontScale(),
+                          it.x - 7.f, it.y + it.baseline + 6.f * app.fontScale());
     app.rt->DrawText(it.marker.c_str(), (UINT32)it.marker.size(), app.fmtMarkerRight.get(),
                      rc, app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
@@ -402,7 +402,7 @@ int currentOutlineIndex(const App& app) {
         }
         return cur;
     }
-    const float threshold = tab.scrollY + app.toolbarInset() + 64.f;
+    const float threshold = tab.scrollY + 64.f;
     for (int i = 0; i < (int)tab.toc.size(); ++i) {
         size_t b = (size_t)tab.toc[i].blockIndex;
         if (b >= tab.lay.blockY.size()) break;
@@ -488,6 +488,33 @@ void drawOutline(App& app) {
 
 }  // namespace
 
+static void initDocumentFonts(App& app) {
+    const float scale = app.fontScale();
+    app.fmtBody = makeFormat(app, L"Segoe UI", 15.5f * scale, DWRITE_FONT_WEIGHT_NORMAL, 1.65f);
+    app.fmtHead[0] = makeFormat(app, L"Segoe UI", 29.f * scale, DWRITE_FONT_WEIGHT_BOLD, 1.30f);
+    app.fmtHead[1] = makeFormat(app, L"Segoe UI", 22.f * scale, DWRITE_FONT_WEIGHT_BOLD, 1.35f);
+    app.fmtHead[2] = makeFormat(app, L"Segoe UI", 18.f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.40f);
+    app.fmtHead[3] = makeFormat(app, L"Segoe UI", 16.f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
+    app.fmtHead[4] = makeFormat(app, L"Segoe UI", 15.5f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
+    app.fmtHead[5] = makeFormat(app, L"Segoe UI", 15.f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
+    app.fmtCode = makeFormat(app, L"Consolas", 13.5f * scale, DWRITE_FONT_WEIGHT_NORMAL, 1.55f);
+    app.fmtTable = makeFormat(app, L"Segoe UI", 14.5f * scale, DWRITE_FONT_WEIGHT_NORMAL, 1.45f);
+    app.fmtTableHead = makeFormat(app, L"Segoe UI", 14.5f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
+
+    app.fmtMarkerRight = makeFormat(app, L"Segoe UI", 15.5f * scale, DWRITE_FONT_WEIGHT_NORMAL, 1.65f);
+    if (app.fmtMarkerRight) {
+        app.fmtMarkerRight->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        app.fmtMarkerRight->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+
+    // Uniform plain-text VS Code-style monospace source format with soft word wrap
+    app.fmtSource = makeFormat(app, L"Consolas", 14.f * scale, DWRITE_FONT_WEIGHT_NORMAL, 1.57f);
+    if (app.fmtSource) {
+        app.fmtSource->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        app.fmtSource->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, app.sourceLineHeight(), 16.5f * scale);
+    }
+}
+
 bool initGraphics(App& app) {
     ID2D1Factory* df = nullptr;
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &df))) return false;
@@ -497,22 +524,7 @@ bool initGraphics(App& app) {
                                    (IUnknown**)app.dwrite.putUnk())))
         return false;
 
-    app.fmtBody = makeFormat(app, L"Segoe UI", 15.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.65f);
-    app.fmtHead[0] = makeFormat(app, L"Segoe UI", 29.f, DWRITE_FONT_WEIGHT_BOLD, 1.30f);
-    app.fmtHead[1] = makeFormat(app, L"Segoe UI", 22.f, DWRITE_FONT_WEIGHT_BOLD, 1.35f);
-    app.fmtHead[2] = makeFormat(app, L"Segoe UI", 18.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.40f);
-    app.fmtHead[3] = makeFormat(app, L"Segoe UI", 16.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
-    app.fmtHead[4] = makeFormat(app, L"Segoe UI", 15.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
-    app.fmtHead[5] = makeFormat(app, L"Segoe UI", 15.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
-    app.fmtCode = makeFormat(app, L"Consolas", 13.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.55f);
-    app.fmtTable = makeFormat(app, L"Segoe UI", 14.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.45f);
-    app.fmtTableHead = makeFormat(app, L"Segoe UI", 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.45f);
-
-    app.fmtMarkerRight = makeFormat(app, L"Segoe UI", 15.5f, DWRITE_FONT_WEIGHT_NORMAL, 1.65f);
-    if (app.fmtMarkerRight) {
-        app.fmtMarkerRight->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-        app.fmtMarkerRight->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
+    initDocumentFonts(app);
 
     app.fmtToc = makeFormat(app, L"Segoe UI", 13.f, DWRITE_FONT_WEIGHT_NORMAL, 1.4f);
     app.fmtTocActive = makeFormat(app, L"Segoe UI", 13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.4f);
@@ -531,12 +543,6 @@ bool initGraphics(App& app) {
     setSingleLineEllipsis(app, app.fmtStatusMid.get(), DWRITE_TEXT_ALIGNMENT_CENTER);
     setSingleLineEllipsis(app, app.fmtStatusRight.get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-    // Uniform plain-text VS Code-style monospace source format with soft word wrap
-    app.fmtSource = makeFormat(app, L"Consolas", 14.f, DWRITE_FONT_WEIGHT_NORMAL, 1.57f);
-    if (app.fmtSource) {
-        app.fmtSource->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        app.fmtSource->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, srcLineHeight(), 16.5f);
-    }
     app.fmtSourceNum = makeFormat(app, L"Consolas", 12.f, DWRITE_FONT_WEIGHT_NORMAL, 1.5f);
     if (app.fmtSourceNum) {
         app.fmtSourceNum->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -545,13 +551,8 @@ bool initGraphics(App& app) {
     }
 
     app.fmtIcon = makeFormat(app, L"Segoe UI", 12.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.2f);
-    app.fmtIconBold = makeFormat(app, L"Segoe UI", 14.f, DWRITE_FONT_WEIGHT_BOLD, 1.2f);
-    app.fmtIconItalic = makeFormat(app, L"Times New Roman", 15.f, DWRITE_FONT_WEIGHT_NORMAL, 1.2f,
-                                   DWRITE_FONT_STYLE_ITALIC);
     app.fmtIconMono = makeFormat(app, L"Consolas", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.2f);
     setIconFormat(app.fmtIcon.get());
-    setIconFormat(app.fmtIconBold.get());
-    setIconFormat(app.fmtIconItalic.get());
     setIconFormat(app.fmtIconMono.get());
 
     for (const wchar_t* family : {L"Segoe Fluent Icons", L"Segoe MDL2 Assets"}) {
@@ -650,7 +651,7 @@ ScrollGeom scrollGeom(const App& app) {
     float contentH = app.viewH();
     float curScroll = 0.f;
     if (tab.mode == Mode::Source) {
-        contentH = std::max(tab.src.totalH + 14.f + app.toolbarInset(), app.viewH());
+        contentH = std::max(tab.src.totalH + 14.f, app.viewH());
         curScroll = tab.srcScrollY;
     } else {
         contentH = std::max({tab.lay.contentH, tab.lay.heightFloor, app.viewH()});
@@ -676,7 +677,7 @@ void scrollToThumb(App& app, float thumbY) {
     float t = std::clamp((thumbY - g.trackY) / span, 0.f, 1.f);
     const Tab& tab = app.tab();
     if (tab.mode == Mode::Source) {
-        float contentH = std::max(tab.src.totalH + 14.f + app.toolbarInset(), app.viewH());
+        float contentH = std::max(tab.src.totalH + 14.f, app.viewH());
         srcScrollTo(app, t * (contentH - app.viewH()));
     } else {
         float contentH = std::max({tab.lay.contentH, tab.lay.heightFloor, app.viewH()});
@@ -698,7 +699,7 @@ void scrollTo(App& app, float y) {
 
 void ensureLayoutForView(App& app) {
     if (!app.hasTab() || app.tab().mode != Mode::Preview) return;
-    const float key = app.contentRight() - app.contentLeft() + (app.showToolbar ? 0.25f : 0.f);
+    const float key = app.contentRight() - app.contentLeft();
     if (app.tab().layoutWidth != key) {
         reflowAnchor(app);
         return;
@@ -741,6 +742,11 @@ void scrollOutline(App& app, float dy) {
 void resolvePendingScroll(App& app) {
     Tab& tab = app.tab();
     if (tab.pendingBlock >= 0 && tab.pendingBlock < (int)tab.lay.next) {
+        // A wrapped paragraph may span several screens after zooming.
+        if (tab.pendingHeight > 0.f) {
+            tab.pendingOffset *= tab.lay.items[tab.pendingBlock].h / tab.pendingHeight;
+            tab.pendingHeight = 0.f;
+        }
         const float y = tab.lay.blockY[(size_t)tab.pendingBlock] + tab.pendingOffset;
         if (tab.lay.done || tab.lay.contentH >= y + app.viewH()) {
             tab.pendingBlock = -1;
@@ -751,7 +757,7 @@ void resolvePendingScroll(App& app) {
         tab.scrollY = std::clamp(tab.scrollY, 0.f, std::max(0.f, tab.lay.contentH - app.viewH()));
 }
 
-void scrollToBlock(App& app, int blockIndex, float offset) {
+void scrollToBlock(App& app, int blockIndex, float offset, float oldHeight) {
     if (!app.hasTab() || blockIndex < 0 || (size_t)blockIndex >= app.tab().doc.blocks.size()) return;
     if (app.tab().mode == Mode::Source) {
         srcScrollToLine(app, app.tab().doc.blocks[(size_t)blockIndex].firstLine);
@@ -759,6 +765,7 @@ void scrollToBlock(App& app, int blockIndex, float offset) {
     }
     app.tab().pendingBlock = blockIndex;
     app.tab().pendingOffset = offset;
+    app.tab().pendingHeight = oldHeight;
     ensureLayoutForView(app);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
@@ -773,12 +780,17 @@ void toggleOutline(App& app) {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
-void toggleToolbar(App& app) {
-    app.showToolbar = !app.showToolbar;
-    if (app.hasTab()) {
-        if (app.tab().mode == Mode::Preview) reflowAnchor(app);
-        else srcSyncLayout(app);
-    }
+void setZoom(App& app, int percent) {
+    percent = std::clamp(percent, App::minZoom, App::maxZoom);
+    if (percent == app.zoom) return;
+    app.zoom = percent;
+    if (!app.dwrite) return;
+
+    translateDismissAll(app);
+    initDocumentFonts(app);
+    for (auto& tab : app.tabs) tab.layoutWidth = -1.f;
+    if (app.hasTab() && app.tab().mode == Mode::Source) srcSyncLayout(app);
+    else ensureLayoutForView(app);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 

@@ -452,7 +452,7 @@ void revealPreviewCaret(App& app, bool scrollVertically) {
     float x, y, height;
     if (!previewCaretPoint(app, x, y, height)) return;
     if (!scrollVertically) return;
-    const float topSafe = app.contentTop() + app.toolbarInset() + 8.f;
+    const float topSafe = app.contentTop() + 8.f;
     const float bottomSafe = app.cardBottom() - 8.f;
     float desiredY = tab.scrollY;
     if (y < topSafe) desiredY += y - topSafe;
@@ -702,10 +702,6 @@ int previewLinkAt(App& app, float x, float y) {
         const auto bar = findBarRect(app);
         if (x >= bar.left && x <= bar.right && y >= bar.top && y <= bar.bottom) return -1;
     }
-    if (app.showToolbar) {
-        const auto pill = floatingToolbarRect(app);
-        if (x >= pill.left && x <= pill.right && y >= pill.top && y <= pill.bottom) return -1;
-    }
     const auto& tab = app.tab();
     const float localY = y - app.contentTop() + tab.scrollY;
     const Item* item = itemAt(app, localY);
@@ -823,7 +819,7 @@ void rememberReadingPosition(App& app, const Tab& tab) {
     int line = 0;
     if (tab.mode == Mode::Source) {
         if (!tab.src.lineY.empty()) {
-            float docY = std::max(0.f, tab.srcScrollY - (14.f + app.toolbarInset()));
+            float docY = std::max(0.f, tab.srcScrollY - 14.f);
             auto it = std::upper_bound(tab.src.lineY.begin(), tab.src.lineY.end(), docY);
             line = it == tab.src.lineY.begin() ? 0 : (int)(it - tab.src.lineY.begin()) - 1;
         } else {
@@ -880,6 +876,7 @@ void reloadTabFromDisk(App& app, int index, const std::wstring& text) {
     tab.pendingBlock = hasScrollAnchor
         ? std::min(blockForLine(tab.doc, line), (int)tab.doc.blocks.size() - 1) : -1;
     tab.pendingOffset = offset;
+    tab.pendingHeight = 0.f;
     if (active) {
         imageRetryFailed();
         layoutReset(app);

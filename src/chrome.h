@@ -10,19 +10,8 @@ enum class ChromeAction {
     SelectTab,
     ToggleMode,
     ToggleTheme,
-    ToggleToolbar,
+    FontSize,
     Outline,
-    H1,
-    H2,
-    H3,
-    Bold,
-    Italic,
-    Strike,
-    List,
-    Quote,
-    Code,
-    Link,
-    Image,
     FindNext,
     FindPrev,
     CloseFind,
@@ -44,7 +33,7 @@ int tabDropTargetAt(const App& app, float dragLeftX, float* clampedLeftOut = nul
 D2D1_RECT_F tabOverflowRect(const App& app);
 D2D1_RECT_F findBarRect(const App& app);
 D2D1_RECT_F findInputRect(const App& app);
-D2D1_RECT_F floatingToolbarRect(const App& app);
+D2D1_RECT_F fontButtonRect(const App& app);
 D2D1_RECT_F captionMinRect(const App& app);
 D2D1_RECT_F captionMaxRect(const App& app);
 D2D1_RECT_F captionCloseRect(const App& app);

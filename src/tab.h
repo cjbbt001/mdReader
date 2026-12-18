@@ -71,12 +71,12 @@ struct Editor {
     std::wstring selectedText() const;
 
     void wrapSelection(const std::wstring& before, const std::wstring& after);
-    void prefixLines(const std::wstring& prefix);
     Pos indexToPos(size_t idx) const;
     size_t posToIndex(Pos p) const;
 };
 
 struct SourceLayout {
+    float lineHeight = 0.f;
     float wrapWidth = -1.f;
     uint64_t version = 0;
     std::vector<int> rows;
@@ -118,6 +118,7 @@ struct Tab {
     int editFirst = -1, editLast = -1;
     int pendingBlock = -1;
     float pendingOffset = 0.f;
+    float pendingHeight = 0.f;
     float layoutWidth = -1.f;
     int charCount = 0;
     std::unordered_map<int, float> hScroll;

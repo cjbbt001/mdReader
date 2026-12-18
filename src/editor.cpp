@@ -353,35 +353,3 @@ void Editor::wrapSelection(const std::wstring& before, const std::wstring& after
     goalX = -1.f;
     touch();
 }
-
-void Editor::prefixLines(const std::wstring& prefix) {
-    snapshot(nowTick());
-    Pos a, b;
-    selRange(&a, &b);
-    bool allPrefixed = true;
-    for (int i = a.line; i <= b.line; ++i) {
-        const std::wstring& l = lines[(size_t)i];
-        size_t k = l.find_first_not_of(L" \t");
-        if (k == std::wstring::npos) k = l.size();
-        if (l.compare(k, prefix.size(), prefix) != 0) { allPrefixed = false; break; }
-    }
-    for (int i = a.line; i <= b.line; ++i) {
-        std::wstring& l = lines[(size_t)i];
-        size_t k = l.find_first_not_of(L" \t");
-        if (k == std::wstring::npos) k = l.size();
-        if (allPrefixed) {
-            l.erase(k, prefix.size());
-            if (caret.line == i && caret.col > (int)k)
-                caret.col = std::max((int)k, caret.col - (int)prefix.size());
-            if (anchor.line == i && anchor.col > (int)k)
-                anchor.col = std::max((int)k, anchor.col - (int)prefix.size());
-        } else {
-            l.insert(k, prefix);
-            if (caret.line == i && caret.col >= (int)k) caret.col += (int)prefix.size();
-            if (anchor.line == i && anchor.col >= (int)k) anchor.col += (int)prefix.size();
-        }
-    }
-    goalCol = -1;
-    goalX = -1.f;
-    touch();
-}

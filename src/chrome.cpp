@@ -14,24 +14,11 @@ constexpr float kTabMaxW = 176.f;
 constexpr float kTabGap = 6.f;
 constexpr float kTabActionW = 28.f;
 
-constexpr float kFloatBtn = 28.f;
-constexpr float kFloatGap = 2.f;
-constexpr float kFloatDivW = 11.f;
-constexpr float kFloatPadX = 12.f;
-constexpr float kFloatH = 36.f;
-
 constexpr ChromeAction kHeaderRightActions[4] = {
     ChromeAction::ToggleMode,
     ChromeAction::ToggleTheme,
-    ChromeAction::ToggleToolbar,
+    ChromeAction::FontSize,
     ChromeAction::Outline,
-};
-
-constexpr ChromeAction kFloatActions[11] = {
-    ChromeAction::H1, ChromeAction::H2, ChromeAction::H3,
-    ChromeAction::Bold, ChromeAction::Italic, ChromeAction::Strike,
-    ChromeAction::List, ChromeAction::Quote, ChromeAction::Code,
-    ChromeAction::Link, ChromeAction::Image,
 };
 
 bool inRect(D2D1_RECT_F r, float x, float y) {
@@ -100,18 +87,6 @@ D2D1_RECT_F tabCloseRect(D2D1_RECT_F tab, bool active) {
     return rect(tab.right - 24.f, cy - 8.f, tab.right - 8.f, cy + 8.f);
 }
 
-void floatButtonRects(const App& app, D2D1_RECT_F out[11], float divX[2]) {
-    D2D1_RECT_F pill = floatingToolbarRect(app);
-    float x = pill.left + kFloatPadX;
-    float top = pill.top + (kFloatH - kFloatBtn) * 0.5f;
-    for (int i = 0; i < 11; ++i) {
-        if (i == 3) { divX[0] = x + kFloatDivW * 0.5f; x += kFloatDivW; }
-        if (i == 6) { divX[1] = x + kFloatDivW * 0.5f; x += kFloatDivW; }
-        out[i] = rect(x, top, x + kFloatBtn, top + kFloatBtn);
-        x += kFloatBtn + (i == 2 || i == 5 || i == 10 ? 0.f : kFloatGap);
-    }
-}
-
 void drawIcon(App& app, ChromeAction a, D2D1_RECT_F r, ID2D1Brush* fg, ID2D1Brush* maskBg) {
     float cx = (r.left + r.right) * 0.5f;
     float cy = (r.top + r.bottom) * 0.5f;
@@ -158,7 +133,7 @@ void drawIcon(App& app, ChromeAction a, D2D1_RECT_F r, ID2D1Brush* fg, ID2D1Brus
         }
         break;
     }
-    case ChromeAction::ToggleToolbar:
+    case ChromeAction::FontSize:
         text(L"Aa", app.fmtIcon.get());
         break;
     case ChromeAction::Outline:
@@ -168,41 +143,6 @@ void drawIcon(App& app, ChromeAction a, D2D1_RECT_F r, ID2D1Brush* fg, ID2D1Brus
         line(cx + 4.2f, cy - 2.5f, cx + 5.6f, cy - 2.5f, 1.1f);
         line(cx + 4.2f, cy, cx + 5.6f, cy, 1.1f);
         line(cx + 4.2f, cy + 2.5f, cx + 5.6f, cy + 2.5f, 1.1f);
-        break;
-    case ChromeAction::H1: text(L"H1", app.fmtIcon.get()); break;
-    case ChromeAction::H2: text(L"H2", app.fmtIcon.get()); break;
-    case ChromeAction::H3: text(L"H3", app.fmtIcon.get()); break;
-    case ChromeAction::Bold: text(L"B", app.fmtIconBold.get()); break;
-    case ChromeAction::Italic: text(L"I", app.fmtIconItalic.get()); break;
-    case ChromeAction::Strike:
-        text(L"S", app.fmtIcon.get());
-        line(cx - 4.2f, cy + 0.5f, cx + 4.2f, cy + 0.5f, 1.3f);
-        break;
-    case ChromeAction::List:
-        for (int i = 0; i < 3; ++i) {
-            float y = cy - 4.5f + i * 4.5f;
-            app.rt->FillEllipse({{cx - 6.f, y}, 1.3f, 1.3f}, fg);
-            line(cx - 2.5f, y, cx + 6.5f, y, 1.3f);
-        }
-        break;
-    case ChromeAction::Quote:
-        line(cx - 5.5f, cy - 5.5f, cx - 5.5f, cy + 5.5f, 2.f);
-        line(cx - 1.5f, cy - 3.f, cx + 6.f, cy - 3.f, 1.3f);
-        line(cx - 1.5f, cy + 2.5f, cx + 3.5f, cy + 2.5f, 1.3f);
-        break;
-    case ChromeAction::Code:
-        text(L"{ }", app.fmtIconMono.get());
-        break;
-    case ChromeAction::Link:
-        app.rt->DrawRoundedRectangle({rect(cx - 6.8f, cy - 4.2f, cx + 1.2f, cy + 1.2f), 2.7f, 2.7f}, fg, 1.25f);
-        app.rt->DrawRoundedRectangle({rect(cx - 1.2f, cy - 1.2f, cx + 6.8f, cy + 4.2f), 2.7f, 2.7f}, fg, 1.25f);
-        break;
-    case ChromeAction::Image:
-        app.rt->DrawRoundedRectangle({rect(cx - 7.f, cy - 5.5f, cx + 7.f, cy + 5.5f), 2.2f, 2.2f}, fg, 1.25f);
-        app.rt->FillEllipse({{cx - 3.2f, cy - 2.f}, 1.3f, 1.3f}, fg);
-        line(cx - 5.8f, cy + 4.f, cx - 1.f, cy - 0.8f, 1.25f);
-        line(cx - 1.f, cy - 0.8f, cx + 1.8f, cy + 1.8f, 1.25f);
-        line(cx + 1.8f, cy + 1.8f, cx + 5.6f, cy - 1.5f, 1.25f);
         break;
     default:
         break;
@@ -286,13 +226,13 @@ void drawHeader(App& app) {
         app.rt->DrawLine({cx, cy + 2.f}, {cx + 3.8f, cy - 1.6f}, app.brMuted.get(), 1.3f);
     }
 
-    // 4 Right-side Icon Switches: Mode, Theme, Toolbar, Outline
+    // 4 Right-side Icon Switches: Mode, Theme, Font Size, Outline
     for (int i = 0; i < 4; ++i) {
         D2D1_RECT_F r = headerToolRect(app, i);
         ChromeAction a = kHeaderRightActions[i];
         bool active = false;
         if (a == ChromeAction::ToggleMode) active = app.hasTab() && app.tab().mode == Mode::Source;
-        else if (a == ChromeAction::ToggleToolbar) active = app.showToolbar;
+        else if (a == ChromeAction::FontSize) active = app.zoom != 100;
         else if (a == ChromeAction::Outline) active = app.showOutline;
 
         bool hot = app.hoverBtn == i + 1;
@@ -316,32 +256,6 @@ void drawHeader(App& app) {
         app.rt->DrawText(glyph[i], 1, app.fmtCaption.get(), cap[i],
                          hot ? app.brText.get() : app.brMuted.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
-}
-
-void drawFloatingToolbar(App& app) {
-    if (!app.showToolbar) return;
-    D2D1_RECT_F pill = floatingToolbarRect(app);
-    if (pill.right - pill.left < 60.f) return;
-
-    app.rt->FillRoundedRectangle({pill, 18.f, 18.f}, app.brPanel.get());
-    app.rt->DrawRoundedRectangle({pill, 18.f, 18.f}, app.brBorder.get(), 1.f);
-
-    app.rt->PushAxisAlignedClip(pill, D2D1_ANTIALIAS_MODE_ALIASED);
-    D2D1_RECT_F btns[11];
-    float divX[2];
-    floatButtonRects(app, btns, divX);
-
-    for (float dx : divX)
-        app.rt->FillRectangle(rect(dx, pill.top + 10.f, dx + 1.f, pill.bottom - 10.f), app.brBorder.get());
-
-    bool enabled = app.hasTab();
-    for (int i = 0; i < 11; ++i) {
-        bool hot = enabled && app.hoverBtn == 5 + i;
-        if (hot) app.rt->FillRoundedRectangle({btns[i], 7.f, 7.f}, app.brSurface.get());
-        ID2D1Brush* fg = !enabled ? app.brFaint.get() : (hot ? app.brText.get() : app.brMuted.get());
-        drawIcon(app, kFloatActions[i], btns[i], fg, app.brPanel.get());
-    }
-    app.rt->PopAxisAlignedClip();
 }
 
 void drawFindPill(App& app) {
@@ -531,14 +445,8 @@ D2D1_RECT_F captionMinRect(const App& app) { return capButton(app, 0); }
 D2D1_RECT_F captionMaxRect(const App& app) { return capButton(app, 1); }
 D2D1_RECT_F captionCloseRect(const App& app) { return capButton(app, 2); }
 
-D2D1_RECT_F floatingToolbarRect(const App& app) {
-    D2D1_RECT_F card = app.mainCardRect();
-    constexpr float fullW = kFloatPadX * 2.f + 11.f * kFloatBtn + 8.f * kFloatGap + 2.f * kFloatDivW;
-    float w = std::min(fullW, std::max(80.f, (card.right - card.left) - 24.f));
-    float cx = (card.left + card.right) * 0.5f;
-    float left = std::floor(cx - w * 0.5f);
-    float top = card.top + 10.f;
-    return rect(left, top, left + w, top + kFloatH);
+D2D1_RECT_F fontButtonRect(const App& app) {
+    return headerToolRect(app, 2);
 }
 
 D2D1_RECT_F findBarRect(const App& app) {
@@ -547,8 +455,6 @@ D2D1_RECT_F findBarRect(const App& app) {
     float right = card.right - 14.f;
     float left = right - w;
     float top = card.top + 10.f;
-    if (app.showToolbar && left < floatingToolbarRect(app).right + 10.f)
-        top = card.top + 54.f;
     return rect(left, top, right, top + 36.f);
 }
 
@@ -567,16 +473,6 @@ int chromeHoverButtonAt(const App& app, float x, float y) {
     if (inRect(openBtnRect(app), x, y)) return 0;
     for (int i = 0; i < 4; ++i)
         if (inRect(headerToolRect(app, i), x, y)) return 1 + i;
-    if (app.showToolbar) {
-        D2D1_RECT_F pill = floatingToolbarRect(app);
-        if (inRect(pill, x, y)) {
-            D2D1_RECT_F btns[11];
-            float divX[2];
-            floatButtonRects(app, btns, divX);
-            for (int i = 0; i < 11; ++i)
-                if (inRect(btns[i], x, y)) return 5 + i;
-        }
-    }
     if (inRect(diskChangeReloadRect(app), x, y)) return 16;
     if (inRect(diskChangeDismissRect(app), x, y)) return 17;
     return -1;
@@ -611,16 +507,6 @@ ChromeHit chromeHitTest(const App& app, float x, float y) {
         }
     }
 
-    if (app.showToolbar) {
-        D2D1_RECT_F pill = floatingToolbarRect(app);
-        if (inRect(pill, x, y)) {
-            D2D1_RECT_F btns[11];
-            float divX[2];
-            floatButtonRects(app, btns, divX);
-            for (int i = 0; i < 11; ++i)
-                if (inRect(btns[i], x, y)) return {kFloatActions[i], -1, 5 + i};
-        }
-    }
     if (inRect(diskChangeReloadRect(app), x, y)) return {ChromeAction::ReloadFile, -1, 16};
     if (inRect(diskChangeDismissRect(app), x, y)) return {ChromeAction::DismissDiskChange, -1, 17};
     return {};
@@ -628,7 +514,6 @@ ChromeHit chromeHitTest(const App& app, float x, float y) {
 
 void drawChrome(App& app) {
     drawHeader(app);
-    drawFloatingToolbar(app);
     drawFindPill(app);
     drawStatus(app);
 }

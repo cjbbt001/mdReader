@@ -15,8 +15,6 @@ constexpr float kListIndent = 24.f;
 constexpr float kQuoteIndent = 18.f;
 constexpr float kCodePad = 14.f;
 
-float marginTop(const App& a) { return kBaseMarginTop + a.toolbarInset(); }
-
 float contentW(const App& a) {
     float cardW = a.contentRight() - a.contentLeft();
     float w = cardW - 2.f * kMarginX;
@@ -112,7 +110,7 @@ ComPtr<IDWriteTextLayout> makeLayout(App& app, const std::vector<Run>& runs,
         if (sp.r->strike) tl->SetStrikethrough(TRUE, range);
         if (sp.r->code) {
             tl->SetFontFamilyName(L"Consolas", range);
-            tl->SetFontSize(app.codeSpanSize, range);
+            tl->SetFontSize(app.fmtCode->GetFontSize(), range);
             tl->SetDrawingEffect(app.brCodeText.get(), range);
         }
         if (sp.r->link >= 0) {
@@ -254,9 +252,9 @@ Item layoutBlock(App& app, const Block& b, float y, float cx, float cw) {
     float w = cw - ind;
     bool isList = (b.kind == BKind::Bullet || b.kind == BKind::Ordered);
     if (isList) {
-        const float gutter = b.kind == BKind::Ordered && !b.task
+        const float gutter = app.fontScale() * (b.kind == BKind::Ordered && !b.task
             ? std::max(22.f, 11.f + 9.f * (float)std::to_wstring(b.number).size())
-            : 22.f;
+            : 22.f);
         x += gutter;
         w -= gutter;
     }
@@ -471,7 +469,7 @@ void styleMarkdown(App& app, IDWriteTextLayout* layout, const std::vector<Source
         if (styled.strike) layout->SetStrikethrough(TRUE, range);
         if (styled.code) {
             layout->SetFontFamilyName(L"Consolas", range);
-            layout->SetFontSize(app.codeSpanSize, range);
+            layout->SetFontSize(app.fmtCode->GetFontSize(), range);
             layout->SetDrawingEffect(app.brCodeText.get(), range);
         }
         if (styled.link) {
@@ -497,9 +495,9 @@ void layoutReset(App& app) {
     Tab& tab = app.tab();
     tab.lay = {};
     tab.lay.blockY.assign(tab.doc.blocks.size(), 0.f);
-    tab.lay.contentH = marginTop(app);
+    tab.lay.contentH = kBaseMarginTop;
     tab.lay.done = tab.doc.blocks.empty();
-    tab.layoutWidth = app.contentRight() - app.contentLeft() + (app.showToolbar ? 0.25f : 0.f);
+    tab.layoutWidth = app.contentRight() - app.contentLeft();
 }
 
 void updateDocumentLayout(App& app, Doc doc) {
@@ -538,7 +536,7 @@ void updateDocumentLayout(App& app, Doc doc) {
     layout.items.resize(kept);
     layout.blockY.resize(after.size());
     layout.next = kept;
-    layout.contentH = kept ? blockEnd(layout.items.back(), after[kept - 1]) : marginTop(app);
+    layout.contentH = kept ? blockEnd(layout.items.back(), after[kept - 1]) : kBaseMarginTop;
     if (kept == first && changed <= 32) {
         const float width = contentW(app), x = contentX(app);
         for (size_t i = first; i < newEnd; ++i) {
@@ -574,6 +572,7 @@ void updateDocumentLayout(App& app, Doc doc) {
         else {
             tab.pendingBlock = updated;
             tab.pendingOffset = anchorOffset;
+            tab.pendingHeight = 0.f;
         }
     }
     tab.doc = std::move(doc);
@@ -597,8 +596,10 @@ void reflowAnchor(App& app) {
     const int anchor = tab.pendingBlock >= 0 ? tab.pendingBlock : blockAtScroll(app);
     const float offset = tab.pendingBlock >= 0 ? tab.pendingOffset
                        : (tab.lay.next ? tab.scrollY - tab.lay.blockY[(size_t)anchor] : 0.f);
+    const float height = tab.pendingBlock >= 0 ? tab.pendingHeight
+                       : (offset > 0.f && tab.lay.next ? tab.lay.items[anchor].h : 0.f);
     layoutReset(app);
-    if (!tab.doc.blocks.empty()) scrollToBlock(app, anchor, offset);
+    if (!tab.doc.blocks.empty()) scrollToBlock(app, anchor, offset, height);
     else ensureLayoutForView(app);
 }
 
@@ -648,7 +649,7 @@ void layoutPreviewEditor(App& app) {
     const bool list = kind == BKind::Bullet || kind == BKind::Ordered;
     const bool hangingIndent = list || (base && base->quoteDepth > 0 && kind != BKind::Heading);
     auto& edit = layout.edit;
-    edit.x = base ? base->x : left + (list ? 22.f : 0.f);
+    edit.x = base ? base->x : left + (list ? 22.f * app.fontScale() : 0.f);
 
     UINT32 prefix = 0;
     if (hangingIndent && markerEnd) {

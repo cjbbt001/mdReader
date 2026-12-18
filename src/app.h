@@ -27,9 +27,13 @@ struct App {
     ComPtr<IDWriteTextFormat> fmtBody, fmtCode, fmtTable, fmtTableHead,
         fmtMarkerRight, fmtToc, fmtTocActive, fmtTab, fmtTabActive,
         fmtSource, fmtSourceNum, fmtStatus, fmtStatusMid, fmtStatusRight,
-        fmtIcon, fmtIconBold, fmtIconItalic, fmtIconMono, fmtCaption, fmtHead[6];
+        fmtIcon, fmtIconMono, fmtCaption, fmtHead[6];
 
-    float codeSpanSize = 13.5f;
+    static constexpr int minZoom = 70, maxZoom = 200, zoomStep = 10;
+    int zoom = 100;
+    int zoomWheel = 0;
+    float fontScale() const { return zoom / 100.f; }
+    float sourceLineHeight() const { return 22.f * fontScale(); }
 
     Theme th;
     std::vector<Tab> tabs;
@@ -51,7 +55,6 @@ struct App {
     float outlineW = 240.f;
 
     bool showOutline = false;
-    bool showToolbar = false;
     float outlineScroll = 0.f;
 
     float cardTop() const { return tabStripH + 2.f; }
@@ -63,7 +66,6 @@ struct App {
     }
     float contentTop() const { return cardTop(); }
     float viewH() const { return std::max(1.f, cardBottom() - cardTop()); }
-    float toolbarInset() const { return showToolbar ? 52.f : 0.f; }
 
     D2D1_RECT_F mainCardRect() const { return rect(contentLeft(), cardTop(), contentRight(), cardBottom()); }
     D2D1_RECT_F outlineCardRect() const { return rect(contentRight() + kSashGap, cardTop(), vw - kCardPad, cardBottom()); }
@@ -131,7 +133,7 @@ void closeTab(App& app, int index);
 void selectTab(App& app, int index);
 void switchMode(App& app, Mode mode);
 void toggleMode(App& app);
-void toggleToolbar(App& app);
+void setZoom(App& app, int percent);
 bool saveTab(App& app);
 bool saveTabAs(App& app);
 void updateCharCount(Tab& tab);
@@ -176,14 +178,13 @@ void srcScrollTo(App& app, float y);
 void srcScrollToLine(App& app, int line);
 int srcTopLine(App& app);
 float srcGutterW(const App& app);
-float srcLineHeight();
 
 // ---- layout / scrolling / outline ----
 void scrollTo(App& app, float y);
 void ensureLayoutForView(App& app);
 void toggleOutline(App& app);
 void clampOutlineWidth(App& app);
-void scrollToBlock(App& app, int blockIndex, float offset = -6.f);
+void scrollToBlock(App& app, int blockIndex, float offset = -6.f, float oldHeight = 0.f);
 void resolvePendingScroll(App& app);
 void scrollOutline(App& app, float dy);
 void reflowAnchor(App& app);
@@ -204,7 +205,6 @@ void edRedo(App& app);
 void edMouseDown(App& app, float x, float y, bool extend);
 void edMouseDrag(App& app, float x, float y);
 void edEnsureCaretVisible(App& app);
-void applyFormat(App& app, int action);
 void edSelectAll(App& app);
 
 // ---- find ----

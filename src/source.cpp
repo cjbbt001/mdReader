@@ -4,13 +4,10 @@
 
 namespace {
 
-constexpr float kLineH = 22.f;
 constexpr float kTextPadX = 14.f;
 constexpr float kRightPad = 18.f;
 constexpr float kBaseTopPad = 14.f;
 constexpr float kBottomPad = 48.f;
-
-float srcTopPad(const App& app) { return kBaseTopPad + app.toolbarInset(); }
 
 float srcTextLeft(const App& app) {
     return app.mainCardRect().left + srcGutterW(app) + kTextPadX;
@@ -72,13 +69,11 @@ IDWriteTextLayout* layoutForLine(App& app, int ln, ComPtr<IDWriteTextLayout>& te
 
 void clampSrcScroll(App& app) {
     Tab& tab = app.tab();
-    float maxY = std::max(0.f, tab.src.totalH + srcTopPad(app) - app.viewH());
+    float maxY = std::max(0.f, tab.src.totalH + kBaseTopPad - app.viewH());
     tab.srcScrollY = std::clamp(tab.srcScrollY, 0.f, maxY);
 }
 
 }  // namespace
-
-float srcLineHeight() { return kLineH; }
 
 float srcGutterW(const App& app) {
     int digits = 2;
@@ -97,12 +92,21 @@ void srcSyncLayout(App& app) {
     SourceLayout& src = tab.src;
     const float wrapW = srcWrapWidth(app);
     const int n = ed.lineCount();
-    if (std::fabs(src.wrapWidth - wrapW) < 0.5f && src.version == ed.version &&
+    const bool zoomChanged = src.lineHeight != app.sourceLineHeight();
+    if (!zoomChanged && std::fabs(src.wrapWidth - wrapW) < 0.5f && src.version == ed.version &&
         (int)src.rows.size() == n) {
         clampSrcScroll(app);
         return;
     }
 
+    // Resolve the old viewport before replacing wrapped line heights, also for inactive tabs.
+    int anchor = -1;
+    float fraction = 0.f;
+    if (zoomChanged && src.lineHeight > 0.f && src.version == ed.version && (int)src.rows.size() == n && n > 0) {
+        anchor = lineAtDocY(src, tab.srcScrollY);
+        fraction = (tab.srcScrollY - src.lineY[anchor]) / (src.rows[anchor] * src.lineHeight);
+    }
+    src.lineHeight = app.sourceLineHeight();
     src.wrapWidth = wrapW;
     src.version = ed.version;
     src.rows.resize((size_t)n);
@@ -110,9 +114,7 @@ void srcSyncLayout(App& app) {
     src.cache.clear();
     src.cacheFirst = 0;
 
-    // Fast upper-bound width check: wide CJK glyphs in 14pt Consolas are <= 14.5 DIPs.
-    // Lines well below wrapW are guaranteed single-row without constructing a DWrite layout.
-    const size_t safeChars = (size_t)std::max(0.f, (wrapW - 8.f) / 14.8f);
+    const size_t safeChars = (size_t)std::max(0.f, (wrapW - 8.f) / (14.8f * app.fontScale()));
     float y = 0.f;
     for (int i = 0; i < n; ++i) {
         src.lineY[(size_t)i] = y;
@@ -126,16 +128,18 @@ void srcSyncLayout(App& app) {
             }
         }
         src.rows[(size_t)i] = rows;
-        y += rows * kLineH;
+        y += rows * app.sourceLineHeight();
     }
     src.totalH = y + kBottomPad;
+    if (anchor >= 0)
+        tab.srcScrollY = src.lineY[anchor] + fraction * src.rows[anchor] * app.sourceLineHeight();
     clampSrcScroll(app);
 }
 
 int srcTopLine(App& app) {
     if (!app.hasTab()) return 0;
     srcSyncLayout(app);
-    float docY = std::max(0.f, app.tab().srcScrollY - srcTopPad(app));
+    float docY = std::max(0.f, app.tab().srcScrollY - kBaseTopPad);
     return lineAtDocY(app.tab().src, docY);
 }
 
@@ -157,7 +161,7 @@ void srcScrollToLine(App& app, int line) {
     srcSyncLayout(app);
     Tab& tab = app.tab();
     line = std::clamp(line, 0, tab.ed.lineCount() - 1);
-    srcScrollTo(app, std::max(0.f, tab.src.lineY[(size_t)line] - kLineH));
+    srcScrollTo(app, std::max(0.f, tab.src.lineY[(size_t)line] - app.sourceLineHeight()));
 }
 
 bool srcCaretPoint(App& app, float& x, float& y, float& height) {
@@ -181,11 +185,11 @@ bool srcCaretPoint(App& app, float& x, float& y, float& height) {
     if (tl) {
         DWRITE_HIT_TEST_METRICS hit = {};
         tl->HitTestTextPosition(pos, FALSE, &lx, &ly, &hit);
-        ly = std::floor(ly / kLineH) * kLineH;
+        ly = std::floor(ly / app.sourceLineHeight()) * app.sourceLineHeight();
     }
     x = srcTextLeft(app) + lx;
-    y = app.contentTop() + srcTopPad(app) + tab.src.lineY[(size_t)ln] + ly - tab.srcScrollY;
-    height = kLineH;
+    y = app.contentTop() + kBaseTopPad + tab.src.lineY[(size_t)ln] + ly - tab.srcScrollY;
+    height = app.sourceLineHeight();
     return true;
 }
 
@@ -200,7 +204,7 @@ bool srcSelectionRect(App& app, D2D1_RECT_F& out) {
     b.line = std::clamp(b.line, 0, ed.lineCount() - 1);
 
     const float originX = srcTextLeft(app);
-    const float baseY = app.contentTop() + srcTopPad(app) - tab.srcScrollY;
+    const float baseY = app.contentTop() + kBaseTopPad - tab.srcScrollY;
     bool found = false;
     D2D1_RECT_F bounds = {};
     const int lastLine = std::min(b.line, a.line + 6);
@@ -239,9 +243,9 @@ bool srcSelectionRect(App& app, D2D1_RECT_F& out) {
 void edEnsureCaretVisible(App& app) {
     if (!app.hasTab()) return;
     srcSyncLayout(app);
-    float cx = 0.f, cy = 0.f, ch = kLineH;
+    float cx = 0.f, cy = 0.f, ch = app.sourceLineHeight();
     if (!srcCaretPoint(app, cx, cy, ch)) return;
-    float minTop = app.contentTop() + srcTopPad(app);
+    float minTop = app.contentTop() + kBaseTopPad;
     float maxBottom = app.cardBottom() - 8.f;
     if (cy < minTop)
         app.tab().srcScrollY -= (minTop - cy);
@@ -253,7 +257,7 @@ void edEnsureCaretVisible(App& app) {
 void srcHitTestPoint(App& app, float x, float y, Pos* p) {
     srcSyncLayout(app);
     Tab& tab = app.tab();
-    const float docY = std::max(0.f, y - app.contentTop() - srcTopPad(app) + tab.srcScrollY);
+    const float docY = std::max(0.f, y - app.contentTop() - kBaseTopPad + tab.srcScrollY);
     int ln = lineAtDocY(tab.src, docY);
     ln = std::clamp(ln, 0, tab.ed.lineCount() - 1);
     int col = 0;
@@ -261,7 +265,7 @@ void srcHitTestPoint(App& app, float x, float y, Pos* p) {
     if (IDWriteTextLayout* tl = layoutForLine(app, ln, temp)) {
         float relX = std::max(0.f, x - srcTextLeft(app));
         float relY = std::clamp(docY - tab.src.lineY[(size_t)ln], 0.f,
-                                tab.src.rows[(size_t)ln] * kLineH - 0.5f);
+                                tab.src.rows[(size_t)ln] * app.sourceLineHeight() - 0.5f);
         DWRITE_HIT_TEST_METRICS hit = {};
         BOOL trailing = FALSE, inside = FALSE;
         if (SUCCEEDED(tl->HitTestPoint(relX, relY, &trailing, &inside, &hit)))
@@ -340,20 +344,20 @@ void srcMoveVertical(App& app, int deltaRows, bool extend) {
     srcSyncLayout(app);
     Tab& tab = app.tab();
     Editor& ed = tab.ed;
-    float cx = 0.f, cy = 0.f, ch = kLineH;
+    float cx = 0.f, cy = 0.f, ch = app.sourceLineHeight();
     srcCaretPoint(app, cx, cy, ch);
     float savedGoalX = ed.goalX >= 0.f ? ed.goalX : (cx - srcTextLeft(app));
 
-    float curDocY = (cy - app.contentTop() - srcTopPad(app)) + tab.srcScrollY;
-    float maxDocY = std::max(0.f, tab.src.totalH - kBottomPad - kLineH);
-    float targetDocY = std::clamp(curDocY + deltaRows * kLineH, 0.f, maxDocY) + kLineH * 0.5f;
+    float curDocY = (cy - app.contentTop() - kBaseTopPad) + tab.srcScrollY;
+    float maxDocY = std::max(0.f, tab.src.totalH - kBottomPad - app.sourceLineHeight());
+    float targetDocY = std::clamp(curDocY + deltaRows * app.sourceLineHeight(), 0.f, maxDocY) + app.sourceLineHeight() * 0.5f;
 
     int targetLine = lineAtDocY(tab.src, targetDocY);
     int targetCol = 0;
     ComPtr<IDWriteTextLayout> temp;
     if (IDWriteTextLayout* tl = layoutForLine(app, targetLine, temp)) {
         float relY = std::clamp(targetDocY - tab.src.lineY[(size_t)targetLine], 0.f,
-                                tab.src.rows[(size_t)targetLine] * kLineH - 0.5f);
+                                tab.src.rows[(size_t)targetLine] * app.sourceLineHeight() - 0.5f);
         DWRITE_HIT_TEST_METRICS hit = {};
         BOOL trailing = FALSE, inside = FALSE;
         if (SUCCEEDED(tl->HitTestPoint(savedGoalX, relY, &trailing, &inside, &hit)))
@@ -373,14 +377,14 @@ void srcDraw(App& app) {
     D2D1_RECT_F card = app.mainCardRect();
     const float gutterRight = card.left + srcGutterW(app);
     const float textLeft = srcTextLeft(app);
-    const float topOrigin = card.top + srcTopPad(app) - tab.srcScrollY;
+    const float topOrigin = card.top + kBaseTopPad - tab.srcScrollY;
 
     // Subtle gutter strip inside the inset card
     app.rt->FillRectangle(rect(card.left, card.top, gutterRight, card.bottom), app.brPanel.get());
     app.rt->FillRectangle(rect(gutterRight, card.top, gutterRight + 1.f, card.bottom), app.brBorder.get());
 
-    const float viewDocTop = std::max(0.f, tab.srcScrollY - srcTopPad(app) - kLineH);
-    const float viewDocBot = tab.srcScrollY - srcTopPad(app) + app.viewH() + kLineH;
+    const float viewDocTop = std::max(0.f, tab.srcScrollY - kBaseTopPad - app.sourceLineHeight());
+    const float viewDocBot = tab.srcScrollY - kBaseTopPad + app.viewH() + app.sourceLineHeight();
     const int first = lineAtDocY(src, viewDocTop);
     int last = first;
     while (last + 1 < ed.lineCount() && src.lineY[(size_t)(last + 1)] <= viewDocBot) ++last;
@@ -403,7 +407,7 @@ void srcDraw(App& app) {
 
     for (int ln = first; ln <= last; ++ln) {
         const float y = topOrigin + src.lineY[(size_t)ln];
-        const float h = src.rows[(size_t)ln] * kLineH;
+        const float h = src.rows[(size_t)ln] * app.sourceLineHeight();
 
         if (ln == ed.caret.line) {
             app.rt->FillRectangle(rect(gutterRight + 1.f, y, card.right, y + h), app.brSurface.get());
@@ -413,7 +417,7 @@ void srcDraw(App& app) {
         wchar_t num[16];
         swprintf(num, 16, L"%d", ln + 1);
         app.rt->DrawText(num, (UINT32)wcslen(num), app.fmtSourceNum.get(),
-                         rect(card.left + 4.f, y, gutterRight - 10.f, y + kLineH),
+                         rect(card.left + 4.f, y, gutterRight - 10.f, y + app.sourceLineHeight()),
                          ln == ed.caret.line ? app.brText.get() : app.brFaint.get(),
                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
@@ -459,9 +463,9 @@ void srcDraw(App& app) {
                     float lx = 0.f, ly = 0.f;
                     tl->HitTestTextPosition((UINT32)len, FALSE, &lx, &ly, &hm);
                     endX = textLeft + lx;
-                    endY = y + std::floor(ly / kLineH) * kLineH;
+                    endY = y + std::floor(ly / app.sourceLineHeight()) * app.sourceLineHeight();
                 }
-                app.rt->FillRectangle(rect(endX, endY, endX + 7.f, endY + kLineH), app.brSel.get());
+                app.rt->FillRectangle(rect(endX, endY, endX + 7.f, endY + app.sourceLineHeight()), app.brSel.get());
             }
         }
 
@@ -472,7 +476,7 @@ void srcDraw(App& app) {
 
     // Crisp monochrome caret
     if (app.caretOn && !app.findOpen && GetFocus() == app.hwnd) {
-        float cx = 0.f, cy = 0.f, ch = kLineH;
+        float cx = 0.f, cy = 0.f, ch = app.sourceLineHeight();
         if (srcCaretPoint(app, cx, cy, ch) && cy + ch >= card.top && cy <= card.bottom) {
             app.rt->FillRectangle(rect(cx, cy + 3.5f, cx + 1.35f, cy + ch - 3.f), app.brText.get());
         }
