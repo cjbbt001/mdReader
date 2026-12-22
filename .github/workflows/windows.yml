@@ -1,0 +1,36 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the release with the static MSVC runtime
+        run: |
+          cmake -S . -B build/release -A x64
+          cmake --build build/release --config Release --parallel
+      - name: Check the production executable without signing
+        run: ./tools/package.ps1 -CheckOnly -Exe build/release/Release/MdReader.exe
+      - name: Build isolated tests
+        run: |
+          cmake -S . -B build/test -A x64 -DMDREADER_TEST=ON
+          cmake --build build/test --config Release --parallel
+      - name: Test document and attachment recovery
+        run: ./build/test/Release/save_test.exe
+      - name: Test the UI on a disposable desktop
+        run: python -B tools/smoke.py build/test/Release/MdReader.exe
+      - name: Test offline update and rollback
+        run: python -B tools/update_smoke.py build/test/Release/MdReader.exe

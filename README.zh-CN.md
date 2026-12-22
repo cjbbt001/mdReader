@@ -2,7 +2,7 @@ English version: [README.md](README.md)
 
 # MdReader
 
-Windows 下的轻量原生 Markdown 阅读与编辑器。单个约 `1.9 MiB` 静态可执行文件，基于 Win32、Direct2D、DirectWrite 与 md4c，冷启动约 30 ms，无需任何运行库，解压即用。
+Windows x64 下的轻量 Markdown 阅读与编辑器。基于 Win32、Direct2D、DirectWrite 和 md4c，1.4.0 的 MSVC 发行版仅约 1.13 MiB。单个原生 EXE，解压即可使用，无需额外安装运行库。
 
 ![MdReader 浅色图文阅读实机截图](docs/screenshot.png)
 
@@ -48,7 +48,15 @@ MdReader 的界面与内置划词翻译组件均在 Figma 中按统一的极简�
 
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/cjbbt001/mdReader/releases) 下载压缩包，解压后直接运行 `MdReader.exe`。
+从 [GitHub Releases](https://github.com/cjbbt001/mdReader/releases) 下载 `MdReader-win64.zip`，解压到自己可写的文件夹，运行 `MdReader.exe`。升级和卸载见[使用说明](docs/QUICKSTART.md)。
+
+- 点击顶栏 `Aa`，可在跟随明暗主题的浮层里查看当前比例、调整字号或重置。
+- 从 1.4.0 起，按 `F1` 或右键标题栏打开「关于与更新」。点击「检查更新」才会向 GitHub 查询版本，下载和重启均由你确认。无定时检查，无常驻更新服务。
+- 更早版本需要先手动升级一次。保存文档并退出程序，用新版 EXE 替换原位置的程序即可。
+
+| 字号浮卡 | 关于与更新 |
+| --- | --- |
+| ![深色字号浮卡](docs/zoom.png) | ![浅色更新面板](docs/update.png) |
 
 常用命令行参数：
 
@@ -67,6 +75,7 @@ MdReader.exe --register          # 注册为 .md 可选打开方式（--unregist
 | `Ctrl+J` | 打开 / 收起大纲 | `Ctrl+F` | 页内查找（`F3` / `Shift+F3` 跳转） |
 | `Ctrl+B` / `Ctrl+I` | 加粗 / 斜体 | `Ctrl+K` | 插入链接 |
 | `Ctrl+滚轮` / `Ctrl++` / `Ctrl+-` | 调整字号（70%–200%，重启保留） | `Ctrl+0` | 恢复 100% |
+| `F1` | 关于与更新 | `F4` | 从磁盘重载 |
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 | `Esc` | 关闭翻译浮窗 / 退出行内编辑或查找 |
 | `Alt + 划词 / 双击` | 呼出划词翻译并自动发音 | `Ctrl+Shift+T` | 翻译当前选区（或光标所在单词） |
 
@@ -85,4 +94,10 @@ cmake -S . -B build/msvc -G "Visual Studio 17 2022" -A x64
 cmake --build build/msvc --config Release
 ```
 
-说明：网络请求仅在文档包含远程图片或主动触发划词翻译时按需发起；Markdown 解析基于 [md4c](https://github.com/mity/md4c)（MIT 许可），划词翻译与发音使用有道词典免费接口。
+## Code signing policy
+
+MdReader 会验证更新清单签名及下载文件的 SHA-256。Windows 发布者签名单独处理，详见[代码签名政策](docs/CODE_SIGNING.md)和[发布说明](docs/RELEASING.md)。
+
+打开含远程图片的文档可能自动联网。主动翻译、发音和手动检查更新分别会访问有道或 GitHub，详见[隐私政策](docs/PRIVACY.md)。
+
+本项目原创代码按 [MIT 许可证](LICENSE) 开源，内置的 [md4c](https://github.com/mity/md4c) 保留[独立 MIT 许可声明](docs/LICENSE-md4c.txt)。第三方文字、图片及包含这些内容的截图另计，代码许可不涵盖这些素材。

@@ -16,13 +16,25 @@
 
 namespace {
 
+#ifdef MDREADER_TEST
+constexpr wchar_t instanceName[] = L"MDReader.Test.SingleInstance";
+constexpr wchar_t windowClass[] = L"MdReaderTestWindow";
+#else
+constexpr wchar_t instanceName[] = L"MDReader.SingleInstance";
+constexpr wchar_t windowClass[] = L"MdReaderWindow";
+#endif
+
 std::wstring exePath() {
-    wchar_t buf[1024];
-    GetModuleFileNameW(nullptr, buf, 1024);
-    return buf;
+    wchar_t buf[32768];
+    DWORD n = GetModuleFileNameW(nullptr, buf, ARRAYSIZE(buf));
+    return n && n < ARRAYSIZE(buf) ? std::wstring(buf, n) : L"";
 }
 
 std::wstring statePath() {
+#ifdef MDREADER_TEST
+    auto exe = exePath();
+    return exe.substr(0, exe.rfind(L'\\')+1) + L".test-state.txt";
+#else
     wchar_t* p = nullptr;
     std::wstring dir;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) {
@@ -33,6 +45,7 @@ std::wstring statePath() {
     dir += L"\\MDReader";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\state.txt";
+#endif
 }
 
 UINT dpiOf(HWND h) {
@@ -224,76 +237,6 @@ bool isImageExt(const std::wstring& path) {
     return false;
 }
 
-std::wstring encodeMdLinkPath(const std::wstring& s) {
-    std::wstring out;
-    out.reserve(s.size() + 8);
-    for (wchar_t c : s) {
-        if (c == L'\\') out += L'/';
-        else if (c == L' ') out += L"%20";
-        else if (c == L'(') out += L"%28";
-        else if (c == L')') out += L"%29";
-        else out += c;
-    }
-    return out;
-}
-
-std::wstring decodeMdLinkPath(const std::wstring& s) {
-    if (s.empty()) return {};
-    DWORD len = (DWORD)s.size() + 1;
-    std::wstring out(len, L'\0');
-    if (SUCCEEDED(UrlUnescapeW(const_cast<wchar_t*>(s.c_str()), out.data(), &len, URL_UNESCAPE_AS_UTF8))) {
-        out.resize(len);
-        return out;
-    }
-    return s;
-}
-
-bool assetsDirForPath(const std::wstring& docPath, std::wstring* dir, std::wstring* rel) {
-    size_t slash = docPath.find_last_of(L"\\/");
-    std::wstring base = (slash == std::wstring::npos) ? std::wstring() : docPath.substr(0, slash + 1);
-    std::wstring name = (slash == std::wstring::npos) ? docPath : docPath.substr(slash + 1);
-    size_t dot = name.find_last_of(L'.');
-    std::wstring stem = (dot == std::wstring::npos || dot == 0) ? name : name.substr(0, dot);
-    std::wstring folder = stem.empty() ? L"assets" : (stem + L".assets");
-    std::wstring fullFolder = base + folder;
-    if (!CreateDirectoryW(fullFolder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
-        return false;
-    *dir = fullFolder + L"\\";
-    *rel = encodeMdLinkPath(folder) + L"/";
-    return true;
-}
-
-bool ensureDraftImgDir(Tab& tab) {
-    if (!tab.draftImgDir.empty()) return true;
-    wchar_t tmp[MAX_PATH] = L"";
-    DWORD n = GetTempPathW(MAX_PATH, tmp);
-    if (!n || n >= MAX_PATH) return false;
-    static unsigned seq = 0;
-    std::wstring dir = std::wstring(tmp) + L"MdReader-draft-" +
-                       std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++seq);
-    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
-        return false;
-    tab.draftImgDir = dir + L"\\";
-    return true;
-}
-
-void cleanupDraftImgDir(Tab& tab) {
-    if (tab.draftImgDir.empty()) return;
-    WIN32_FIND_DATAW fd = {};
-    HANDLE hf = FindFirstFileW((tab.draftImgDir + L"*").c_str(), &fd);
-    if (hf != INVALID_HANDLE_VALUE) {
-        do {
-            if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0)
-                DeleteFileW((tab.draftImgDir + fd.cFileName).c_str());
-        } while (FindNextFileW(hf, &fd));
-        FindClose(hf);
-    }
-    std::wstring dir = tab.draftImgDir;
-    if (!dir.empty() && dir.back() == L'\\') dir.pop_back();
-    RemoveDirectoryW(dir.c_str());
-    tab.draftImgDir.clear();
-}
-
 bool attachmentDir(App& app, std::wstring* dir, std::wstring* rel) {
     if (!app.hasTab()) return false;
     Tab& tab = app.tab();
@@ -311,18 +254,6 @@ bool attachmentDir(App& app, std::wstring* dir, std::wstring* rel) {
     return true;
 }
 
-std::wstring uniqueAttachName(const std::wstring& dir, const std::wstring& wanted) {
-    std::wstring stem = wanted, ext;
-    size_t dot = wanted.find_last_of(L'.');
-    if (dot != std::wstring::npos) { stem = wanted.substr(0, dot); ext = wanted.substr(dot); }
-    std::wstring candidate = wanted;
-    for (int n = 1; n < 1000; ++n) {
-        if (GetFileAttributesW((dir + candidate).c_str()) == INVALID_FILE_ATTRIBUTES) return candidate;
-        candidate = stem + L"-" + std::to_wstring(n) + ext;
-    }
-    return wanted;
-}
-
 std::wstring timestampImageName() {
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -332,9 +263,18 @@ std::wstring timestampImageName() {
     return raw;
 }
 
-void insertImageRef(App& app, const std::wstring& relLink) {
+void insertImageRef(App& app, const std::wstring& rel, const std::wstring& name) {
+    Tab& tab = app.tab();
+    if (tab.path.empty()) {
+        const auto stamp = fileStamp(tab.draftImgDir + name);
+        if (!stamp || !stamp->exists) {
+            MessageBoxW(app.hwnd, L"无法确认暂存图片，未插入链接。", L"MdReader", MB_ICONWARNING);
+            return;
+        }
+        tab.draftImages.emplace_back(name, *stamp);
+    }
     prepareEditor(app);
-    std::wstring line = L"![](" + relLink + L")";
+    std::wstring line = L"![](" + rel + encodeMdLinkPath(name) + L")";
     if (app.tab().ed.caret.col > 0) line.insert(0, 1, L'\n');
     edInsertText(app, line + L'\n');
 }
@@ -344,64 +284,9 @@ bool insertImageFile(App& app, const std::wstring& srcFile) {
     std::wstring dir, rel;
     if (!attachmentDir(app, &dir, &rel)) return false;
     std::wstring name = uniqueAttachName(dir, fileNameOf(srcFile));
-    if (!CopyFileW(srcFile.c_str(), (dir + name).c_str(), TRUE)) return false;
-    insertImageRef(app, rel + encodeMdLinkPath(name));
+    if (name.empty() || !CopyFileW(srcFile.c_str(), (dir + name).c_str(), TRUE)) return false;
+    insertImageRef(app, rel, name);
     return true;
-}
-
-void migrateDraftImages(Tab& tab, const std::wstring& destDocPath) {
-    if (tab.draftImgDir.empty()) return;
-    const std::wstring prefix = L".draft/";
-    bool hasRef = false;
-    for (const auto& l : tab.ed.lines) {
-        if (l.find(prefix) != std::wstring::npos) { hasRef = true; break; }
-    }
-    if (!hasRef) { cleanupDraftImgDir(tab); return; }
-
-    std::wstring dir, rel;
-    if (!assetsDirForPath(destDocPath, &dir, &rel)) return;
-
-    std::vector<std::pair<std::wstring, std::wstring>> moved;
-    auto resolveMoved = [&](const std::wstring& encodedName) -> std::wstring {
-        for (const auto& kv : moved) if (kv.first == encodedName) return kv.second;
-        std::wstring rawName = decodeMdLinkPath(encodedName);
-        std::wstring src = tab.draftImgDir + rawName;
-        if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
-        std::wstring finalName = uniqueAttachName(dir, rawName);
-        std::wstring dst = dir + finalName;
-        if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED)) return {};
-        std::wstring replacement = rel + encodeMdLinkPath(finalName);
-        moved.push_back({encodedName, replacement});
-        return replacement;
-    };
-
-    bool changed = false;
-    for (auto& l : tab.ed.lines) {
-        size_t pos = 0;
-        while ((pos = l.find(prefix, pos)) != std::wstring::npos) {
-            size_t end = pos + prefix.size();
-            while (end < l.size() && l[end] != L')' && !iswspace(l[end]) && l[end] != L'"' && l[end] != L'\'')
-                ++end;
-            std::wstring encodedName = l.substr(pos + prefix.size(), end - (pos + prefix.size()));
-            std::wstring rep = resolveMoved(encodedName);
-            if (!rep.empty()) {
-                l.replace(pos, end - pos, rep);
-                pos += rep.size();
-                changed = true;
-            } else {
-                pos = end;
-            }
-        }
-    }
-    cleanupDraftImgDir(tab);
-    if (changed) {
-        tab.ed.touch();
-        updateCharCount(tab);
-        parseText(tab.ed.text(), tab.doc);
-        buildToc(tab.doc, tab.toc);
-        tab.previewStale = false;
-        tab.src.invalidate();
-    }
 }
 
 bool pasteImageFiles(App& app) {
@@ -441,11 +326,7 @@ bool pastePngStream(App& app) {
     std::wstring dir, rel;
     if (!attachmentDir(app, &dir, &rel)) return true;
     std::wstring name = uniqueAttachName(dir, timestampImageName());
-    std::ofstream f((dir + name).c_str(), std::ios::binary | std::ios::trunc);
-    if (!f) return true;
-    f.write((const char*)bytes.data(), (std::streamsize)bytes.size());
-    f.close();
-    insertImageRef(app, rel + encodeMdLinkPath(name));
+    if (!name.empty() && writeNewImage(dir + name, bytes)) insertImageRef(app, rel, name);
     return true;
 }
 
@@ -453,7 +334,7 @@ bool pasteDib(App& app) {
     std::wstring dir, rel;
     if (!attachmentDir(app, &dir, &rel)) return true;
     std::wstring name = uniqueAttachName(dir, timestampImageName());
-    if (saveClipboardImage(app.hwnd, dir + name)) insertImageRef(app, rel + encodeMdLinkPath(name));
+    if (!name.empty() && saveClipboardImage(app.hwnd, dir + name)) insertImageRef(app, rel, name);
     return true;
 }
 
@@ -598,25 +479,7 @@ void handleChrome(App& app, ChromeAction a, int index) {
     case ChromeAction::SelectTab: selectTab(app, index); break;
     case ChromeAction::Outline: toggleOutline(app); break;
     case ChromeAction::ToggleMode: toggleMode(app); break;
-    case ChromeAction::FontSize: {
-        HMENU menu = CreatePopupMenu();
-        if (!menu) break;
-        const auto label = L"字号  " + std::to_wstring(app.zoom) + L"%";
-        AppendMenuW(menu, MF_GRAYED, 0, label.c_str());
-        AppendMenuW(menu, app.zoom == App::maxZoom ? MF_GRAYED : MF_STRING, 1, L"放大\tCtrl++");
-        AppendMenuW(menu, app.zoom == App::minZoom ? MF_GRAYED : MF_STRING, 2, L"缩小\tCtrl+-");
-        AppendMenuW(menu, MF_STRING, 3, L"恢复默认\tCtrl+0");
-        const auto bounds = fontButtonRect(app);
-        POINT pt = {(LONG)(bounds.right * app.dpi / 96.f), (LONG)(bounds.bottom * app.dpi / 96.f)};
-        ClientToScreen(app.hwnd, &pt);
-        const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN,
-                                        pt.x, pt.y, 0, app.hwnd, nullptr);
-        DestroyMenu(menu);
-        if (cmd == 1) setZoom(app, app.zoom + App::zoomStep);
-        if (cmd == 2) setZoom(app, app.zoom - App::zoomStep);
-        if (cmd == 3) setZoom(app, 100);
-        break;
-    }
+    case ChromeAction::FontSize: toggleZoomPopup(app); break;
     case ChromeAction::ToggleTheme: toggleTheme(app); break;
     case ChromeAction::FindNext: findNext(app, 1); break;
     case ChromeAction::FindPrev: findNext(app, -1); break;
@@ -696,6 +559,9 @@ void onKeyDown(App& app, WPARAM vk, bool ctrl, bool shift) {
         case '0': case VK_NUMPAD0: setZoom(app, 100); return;
         }
     }
+    if (vk == VK_ESCAPE && dismissZoomPopup(app)) return;
+    if (vk != VK_CONTROL && vk != VK_SHIFT) dismissZoomPopup(app);
+    if (vk == VK_F1 && !ctrl && !shift) { openUpdatePanel(app); return; }
     if (vk == VK_ESCAPE && translateHasOverlay(app)) {
         translateDismissAll(app);
         return;
@@ -827,6 +693,7 @@ bool openPath(App& app, const std::wstring& path) { return openDocument(app, pat
 
 void selectTab(App& app, int index) {
     if (index < 0 || index >= (int)app.tabs.size()) return;
+    dismissZoomPopup(app);
     clearImeComp(app);
     translateDismissAll(app);
     if (app.hasTab() && app.active != index) finishPreviewEdit(app);
@@ -902,16 +769,17 @@ bool saveTab(App& app) {
         if (answer == IDNO) return saveTabAs(app);
         if (answer != IDYES) return false;
     }
-    if (!writeAllText(t.path, documentText(t), &*disk, &t.fileStamp)) {
+    std::wstring error;
+    if (!saveDocument(t, t.path, *disk, error)) {
         DWORD attrs = GetFileAttributesW(t.path.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+        if (error.empty() && attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
             int ans = MessageBoxW(app.hwnd,
                 L"当前文件为只读，无法直接覆盖。\n\n是否另存为新文件？",
                 L"MdReader", MB_YESNO | MB_ICONWARNING);
             if (ans == IDYES) return saveTabAs(app);
             return false;
         }
-        MessageBoxW(app.hwnd, L"保存失败", L"MdReader", MB_ICONWARNING);
+        MessageBoxW(app.hwnd, error.empty() ? L"保存失败" : error.c_str(), L"MdReader", MB_ICONWARNING);
         return false;
     }
     t.dirty = t.diskChanged = t.ed.modified = t.diskChangeDismissed = false;
@@ -934,10 +802,19 @@ bool saveTabAs(App& app) {
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     ofn.lpstrDefExt = L"md";
     if (!GetSaveFileNameW(&ofn)) return false;
-    migrateDraftImages(t, buf);
-    if (!writeAllText(buf, documentText(t), nullptr, &t.fileStamp)) {
-        MessageBoxW(app.hwnd, L"保存失败", L"MdReader", MB_ICONWARNING);
+    const auto disk = fileStamp(buf);
+    const auto version = t.ed.version;
+    std::wstring error;
+    if (!disk || !saveDocument(t, buf, *disk, error)) {
+        MessageBoxW(app.hwnd, error.empty() ? L"保存失败" : error.c_str(), L"MdReader", MB_ICONWARNING);
         return false;
+    }
+    if (t.ed.version != version) {
+        updateCharCount(t);
+        parseText(t.ed.text(), t.doc);
+        buildToc(t.doc, t.toc);
+        t.previewStale = false;
+        t.src.invalidate();
     }
     t.path = buf;
     t.name = fileNameOf(buf);
@@ -1267,6 +1144,12 @@ void loadState(App& app) {
         } else if (line.rfind("theme=", 0) == 0 && app.forceTheme == 0) {
             if (line.compare(6, 4, "dark") == 0) { app.themeDark = true; app.forceTheme = 1; }
             else if (line.compare(6, 5, "light") == 0) { app.themeDark = false; app.forceTheme = 2; }
+        } else if (line.rfind("resume=", 0) == 0 && app.update.ready) {
+            std::istringstream record(line.substr(7));
+            std::string path;
+            bool source, active;
+            if (record >> source >> active >> std::quoted(path) && !path.empty())
+                app.update.resume.push_back({widen(path.data(), path.size()), source, active});
         } else if (line.rfind("last=", 0) == 0) {
             std::istringstream record(line.substr(5));
             std::string path;
@@ -1285,7 +1168,7 @@ void loadState(App& app) {
         app.lastFile = app.readingPositions.back().path;
 }
 
-void saveState(App& app) {
+bool saveState(App& app) {
     RECT rc = {};
     GetWindowRect(app.hwnd, &rc);
     std::wostringstream f;
@@ -1297,10 +1180,16 @@ void saveState(App& app) {
     f << "translate=" << (app.translate.enabled ? 1 : 0) << "\n";
     f << "theme=" << (app.themeDark ? "dark" : "light") << "\n";
     f << "last=" << std::quoted(app.lastFile) << '\n';
+    if (app.update.installing) {
+        for (const auto& tab : app.tabs)
+            if (!tab.path.empty())
+                f << "resume=" << (tab.mode == Mode::Source) << ' ' << (&tab == &app.tab())
+                  << ' ' << std::quoted(tab.path) << '\n';
+    }
     for (const auto& pos : app.readingPositions)
         f << "read=" << pos.line << ' ' << pos.offset << ' ' << std::quoted(pos.path) << '\n';
     const std::wstring path = statePath();
-    if (!path.empty()) writeAllText(path, f.str());
+    return !path.empty() && writeAllText(path, f.str());
 }
 
 void registerShell(bool install) {
@@ -1323,7 +1212,6 @@ void registerShell(bool install) {
     regWriteStr(L"Software\\Classes\\Applications\\MdReader.exe\\shell\\open\\command", nullptr, quoted);
     regWriteStr(L"Software\\Classes\\Applications\\MdReader.exe\\Application", L"FriendlyAppName", L"MdReader");
     regWriteStr(L"Software\\Classes\\Applications\\MdReader.exe\\Application", L"ApplicationName", L"MdReader.exe");
-    regWriteStr(L"Software\\Classes\\.md\\OpenWithList", L"a", L"MdReader.exe");
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.md\\OpenWithProgids", 0, nullptr, 0,
                         KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
@@ -1343,8 +1231,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     App* app = (App*)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (!app) return DefWindowProcW(h, msg, wp, lp);
+    if (app->update.page != UpdatePage::Closed && updateInput(*app, msg, wp, lp)) return TRUE;
 
     switch (msg) {
+#ifdef MDREADER_TEST
+    case WM_APP + 99:
+        if (wp == 1) return app->tabs.size();
+        if (wp == 2) return app->active;
+        if (wp == 3) return app->hasTab() && app->tab().mode == Mode::Source;
+        if (wp == 4) return app->zoom;
+        if (wp == 5) return app->zoomPopup.open;
+        return (LRESULT)app->update.page;
+#endif
     case WM_NCCALCSIZE:
         if (!wp) {
             GetWindowRect(h, (RECT*)lp);
@@ -1434,14 +1332,28 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_APP_INIT:
         if (!initGraphics(*app)) {
+            if (app->update.ready) { DestroyWindow(h); return 0; }
             MessageBoxW(h, L"Direct2D 初始化失败", L"MdReader", MB_ICONERROR);
             return 0;
         }
         app->dpi = (float)dpiOf(h);
         updateViewport(*app);
         createTarget(*app);
+        if (!app->rt && app->update.ready) { DestroyWindow(h); return 0; }
         DragAcceptFiles(h, TRUE);
-        if (!app->pendingFile.empty()) openPath(*app, app->pendingFile);
+        if (!app->update.resume.empty()) {
+            int active = -1;
+            for (const auto& tab : app->update.resume) {
+                if (!openDocument(*app, tab.path, false)) continue;
+                if (tab.source) {
+                    switchMode(*app, Mode::Source);
+                    restoreReadingPosition(*app);
+                }
+                if (tab.active) active = app->active;
+            }
+            if (active >= 0) selectTab(*app, active);
+            app->update.resume.clear();
+        } else if (!app->pendingFile.empty()) openPath(*app, app->pendingFile);
         else if (!app->lastFile.empty()) openDocument(*app, app->lastFile, false);
         if (!app->hasTab()) newTab(*app, L"", L"");
         SetTimer(h, 3, 1000, nullptr);
@@ -1472,9 +1384,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             app->caretOn = !app->caretOn;
             if ((app->hasTab() && (app->tab().mode == Mode::Source || app->tab().editFirst >= 0)) || app->findOpen)
                 InvalidateRect(h, nullptr, FALSE);
+        } else if (wp == UPDATE_CLEANUP_TIMER) {
+            cleanupUpdateHelper(*app);
         } else if (wp == 3 && !app->closing) {
             for (int i = 0; i < (int)app->tabs.size(); ++i) checkExternalFile(*app, i);
         }
+        return 0;
+
+    case WM_UPDATE_PROGRESS:
+        if (app->update.page == UpdatePage::Downloading) {
+            app->update.progress = std::min(100, (int)wp);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_UPDATE_DONE:
+        finishUpdateJob(*app);
         return 0;
 
     case WM_APP_IMAGE:
@@ -1492,6 +1416,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_SYSCOMMAND:
+        if ((wp & 0xFFF0) == UPDATE_COMMAND) {
+            openUpdatePanel(*app);
+            return 0;
+        }
         if ((wp & 0xFFF0) == SC_KEYMENU && app->translate.suppressAltMenu) {
             app->translate.suppressAltMenu = false;
             return 0;
@@ -1501,6 +1429,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDBLCLK: {
         float x = dipX(*app, GET_X_LPARAM(lp));
         float y = dipY(*app, GET_Y_LPARAM(lp));
+        if (zoomPopupMouseDown(*app, x, y)) return 0;
         if (translateMouseDown(*app, x, y)) return 0;
         if (y < app->cardTop() || y > app->cardBottom() || !app->hasTab()) return 0;
         if (app->showOutline && x >= app->outlineCardRect().left) return 0;
@@ -1518,6 +1447,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         float x = dipX(*app, GET_X_LPARAM(lp));
         float y = dipY(*app, GET_Y_LPARAM(lp));
+        if (zoomPopupMouseDown(*app, x, y)) return 0;
         if (hitRect(captionCloseRect(*app), x, y)) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
         if (hitRect(captionMaxRect(*app), x, y)) {
             ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
@@ -1629,6 +1559,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             GetCursorPos(&pt);
             ScreenToClient(h, &pt);
             const float x = dipX(*app, pt.x), y = dipY(*app, pt.y);
+            if (zoomPopupSetCursor(*app, x, y)) return TRUE;
             if (app->dragOutline || onOutlineSash(*app, x, y)) {
                 SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_SIZEWE));
                 return TRUE;
@@ -1655,6 +1586,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_KILLFOCUS:
+        dismissZoomPopup(*app);
         translateDismissAll(*app);
         if (app->hasTab()) {
             clearImeComp(*app);
@@ -1744,6 +1676,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (app->selecting) { edMouseDrag(*app, x, y); return 0; }
+        if (zoomPopupMouseMove(*app, x, y)) return 0;
         translateMouseMove(*app, x, y);
 
         int nc = 0;
@@ -1801,6 +1734,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (steps) setZoom(*app, app->zoom + steps * App::zoomStep);
             return 0;
         }
+        dismissZoomPopup(*app);
         translateDismissAll(*app);
         if (app->hasTab()) {
             POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -1826,6 +1760,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_MOUSEHWHEEL:
+        dismissZoomPopup(*app);
         translateDismissAll(*app);
         if (app->hasTab()) {
             POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -1864,6 +1799,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_IME_STARTCOMPOSITION:
+        dismissZoomPopup(*app);
         app->composing = true;
         app->imeComp.clear();
         app->imeCompCursor = 0;
@@ -1959,7 +1895,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_COPYDATA: {
         auto* cds = (COPYDATASTRUCT*)lp;
-        if (cds && cds->dwData == 1 && cds->lpData) openPath(*app, (const wchar_t*)cds->lpData);
+        if (app->closing || !IsWindowEnabled(h) || !cds || cds->dwData != 1 || !cds->lpData ||
+            cds->cbData < sizeof(wchar_t) || cds->cbData % sizeof(wchar_t) ||
+            ((const wchar_t*)cds->lpData)[cds->cbData/sizeof(wchar_t)-1] != 0) return 0;
+        openPath(*app, (const wchar_t*)cds->lpData);
         return 1;
     }
 
@@ -1977,21 +1916,41 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_CLOSE: {
         if (app->closing) return 0;
+        auto& update = app->update;
+        if (update.job) {
+            cancelUpdate(*app);
+            update.closeWhenIdle = true;
+            return 0;
+        }
+        if (!update.installing) cancelUpdate(*app);
         app->closing = true;
         const int prevActive = app->active;
         const std::wstring prevLast = app->lastFile;
         for (int i = 0; i < (int)app->tabs.size(); ++i)
-            if (!confirmClose(*app, i)) { app->closing = false; return 0; }
+            if (!confirmClose(*app, i)) {
+                app->closing = false;
+                update.installing = false;
+                return 0;
+            }
+        if (update.installing && prevActive >= 0) selectTab(*app, prevActive);
         if (app->hasTab()) finishPreviewEdit(*app);
         for (auto& tab : app->tabs) {
             rememberReadingPosition(*app, tab);
-            cleanupDraftImgDir(tab);
         }
         if (prevActive >= 0 && prevActive < (int)app->tabs.size() && !app->tabs[(size_t)prevActive].path.empty())
             app->lastFile = app->tabs[(size_t)prevActive].path;
         else if (!prevLast.empty())
             app->lastFile = prevLast;
-        saveState(*app);
+        const bool saved = saveState(*app);
+        if (update.installing && (!saved || !launchUpdateHelper(*app))) {
+            app->closing = false;
+            cancelUpdate(*app);
+            update.page = UpdatePage::Error;
+            update.error = saved ? L"无法安全替换程序，请从发布页下载。" : L"无法保存会话，已取消更新。";
+            return 0;
+        }
+        for (auto& tab : app->tabs) cleanupDraftImgDir(tab);
+        if (!update.token.empty()) cleanupUpdateHelper(*app);
         DestroyWindow(h);
         return 0;
     }
@@ -2017,6 +1976,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
     std::wstring openArg;
     bool hasDark = false, hasLight = false;
     if (argv) {
+        if (argc == 3 && wcscmp(argv[1],L"--apply-update") == 0) {
+            DWORD pid = wcstoul(argv[2],nullptr,10);
+            LocalFree(argv);
+            return applyUpdate(pid);
+        }
+        if (argc == 3 && (!wcscmp(argv[1],L"--after-update") || !wcscmp(argv[1],L"--after-rollback"))) {
+            prepareUpdateRestart(app,argv[2]);
+            if (app.update.ready && !wcscmp(argv[1],L"--after-rollback")) {
+                app.update.page = UpdatePage::Error;
+                app.update.error = L"更新未成功，已重新打开原版本。";
+            }
+#ifdef MDREADER_TEST
+            else if (app.update.ready && getenv("MDREADER_TEST_STARTUP_FAILURE")) return 1;
+#endif
+            argc = 1;
+        }
         for (int i = 1; i < argc; ++i) {
             std::wstring a = argv[i];
             if (a == L"--dark") hasDark = true;
@@ -2030,9 +2005,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
     app.forceTheme = hasDark ? 1 : (hasLight ? 2 : 0);
     app.themeDark = hasDark || (!hasLight && systemDark());
 
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"MDReader.SingleInstance");
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, instanceName);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND prev = FindWindowW(L"MdReaderWindow", nullptr)) {
+        if (HWND prev = FindWindowW(windowClass, nullptr)) {
             if (!openArg.empty()) {
                 COPYDATASTRUCT cds = {1, (DWORD)((openArg.size() + 1) * sizeof(wchar_t)), (void*)openArg.c_str()};
                 SendMessageW(prev, WM_COPYDATA, 0, (LPARAM)&cds);
@@ -2050,12 +2025,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
     wc.hInstance = hInst;
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
     wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
-    wc.lpszClassName = L"MdReaderWindow";
+    wc.lpszClassName = windowClass;
     if (!RegisterClassExW(&wc)) return 1;
 
-    HWND hwnd = CreateWindowExW(0, L"MdReaderWindow", L"MdReader", WS_OVERLAPPEDWINDOW,
+    HWND hwnd = CreateWindowExW(0, windowClass, L"MdReader", WS_OVERLAPPEDWINDOW,
                                 CW_USEDEFAULT, CW_USEDEFAULT, 1180, 820, nullptr, nullptr, hInst, &app);
     if (!hwnd) return 1;
+    if (HMENU menu = GetSystemMenu(hwnd, FALSE)) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, UPDATE_COMMAND, L"关于与更新\tF1");
+    }
 
     app.pendingFile = openArg;
     loadState(app);

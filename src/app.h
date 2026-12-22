@@ -5,6 +5,8 @@
 #include "tab.h"
 #include "theme.h"
 #include "translate.h"
+#include "zoom.h"
+#include "update.h"
 #include <algorithm>
 
 #define WM_APP_INIT (WM_APP + 2)
@@ -32,6 +34,8 @@ struct App {
     static constexpr int minZoom = 70, maxZoom = 200, zoomStep = 10;
     int zoom = 100;
     int zoomWheel = 0;
+    ZoomPopupState zoomPopup;
+    UpdateState update;
     float fontScale() const { return zoom / 100.f; }
     float sourceLineHeight() const { return 22.f * fontScale(); }
 
@@ -233,5 +237,5 @@ void highlightCode(const std::wstring& code, const std::wstring& lang, std::vect
 
 // ---- settings / shell ----
 void loadState(App& app);
-void saveState(App& app);
+bool saveState(App& app);
 void registerShell(bool install);

@@ -106,6 +106,7 @@ struct Tab {
 
     std::wstring path, name;
     std::wstring draftImgDir;
+    std::vector<std::pair<std::wstring, FileStamp>> draftImages;
     FileStamp fileStamp;
     bool diskChanged = false;
     bool diskChangeDismissed = false;

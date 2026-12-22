@@ -278,7 +278,7 @@ Item layoutBlock(App& app, const Block& b, float y, float cx, float cw) {
     }
 
     if (b.kind == BKind::Math) {
-        it.math = layoutMath(app, b.code, 18.f, true);
+        it.math = layoutMath(app, b.code, 18.f * app.fontScale(), true);
         const float padX = 16.f, padY = 12.f;
         float mw = it.math ? it.math->w : 0.f;
         float mh = it.math ? (it.math->ascent + it.math->descent) : 24.f;

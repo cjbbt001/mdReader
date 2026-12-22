@@ -868,8 +868,19 @@ void paint(App& app) {
     if (app.hasTab() && app.showOutline) drawOutline(app);
     drawChrome(app);
     translateDraw(app);
+    drawZoomPopup(app);
+    drawUpdatePanel(app);
 
     HRESULT hr = app.rt->EndDraw();
+#ifdef MDREADER_BENCH
+    static bool measured = false;
+    if (!measured && SUCCEEDED(hr) && app.hasTab() && !app.tab().lay.items.empty()) {
+        LARGE_INTEGER qpc;
+        QueryPerformanceCounter(&qpc);
+        measured = SetPropW(app.hwnd, L"MdReader.BenchFirstPaintQpc", (HANDLE)(UINT_PTR)qpc.QuadPart) != FALSE;
+    }
+#endif
+    if (SUCCEEDED(hr) && app.hasTab()) updateFirstPaint(app);
     if (hr == D2DERR_RECREATE_TARGET) {
         releaseTarget(app);
         createTarget(app);

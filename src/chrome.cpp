@@ -41,6 +41,41 @@ D2D1_RECT_F headerToolRect(const App& app, int i) {
     return rect(left, top, left + kHeaderBtn, top + kHeaderBtn);
 }
 
+struct ZoomLayout {
+    D2D1_RECT_F card, decrease, value, increase, reset;
+
+    ZoomPart partAt(float x, float y) const {
+        if (inRect(decrease, x, y)) return ZoomPart::Decrease;
+        if (inRect(increase, x, y)) return ZoomPart::Increase;
+        if (inRect(reset, x, y)) return ZoomPart::Reset;
+        return ZoomPart::None;
+    }
+};
+
+// Keep drawing and hit testing in the same DIPs, independent of document zoom.
+ZoomLayout zoomLayout(const App& app) {
+    const auto anchor = fontButtonRect(app);
+    constexpr float width = 192.f;
+    const float x = std::max(8.f, anchor.right - width);
+    float y = app.tabStripH + 8.f;
+    if (app.findOpen) {
+        const auto find = findBarRect(app);
+        if (x < find.right + 8.f && x + width > find.left - 8.f) y = find.bottom + 8.f;
+    }
+    auto cell = [=](float l, float r) { return rect(x + l, y + 8.f, x + r, y + 40.f); };
+    return {rect(x, y, x + width, y + 48.f), cell(8, 40), cell(40, 92),
+            cell(92, 124), cell(136, 184)};
+}
+
+bool zoomEnabled(const App& app, ZoomPart part) {
+    switch (part) {
+    case ZoomPart::Decrease: return app.zoom > App::minZoom;
+    case ZoomPart::Increase: return app.zoom < App::maxZoom;
+    case ZoomPart::Reset: return app.zoom != 100;
+    default: return false;
+    }
+}
+
 struct TabStrip {
     int first = 0, count = 0;
     float width = 0.f;
@@ -232,7 +267,7 @@ void drawHeader(App& app) {
         ChromeAction a = kHeaderRightActions[i];
         bool active = false;
         if (a == ChromeAction::ToggleMode) active = app.hasTab() && app.tab().mode == Mode::Source;
-        else if (a == ChromeAction::FontSize) active = app.zoom != 100;
+        else if (a == ChromeAction::FontSize) active = app.zoomPopup.open || app.zoom != 100;
         else if (a == ChromeAction::Outline) active = app.showOutline;
 
         bool hot = app.hoverBtn == i + 1;
@@ -307,7 +342,7 @@ void drawFindPill(App& app) {
 
     wchar_t count[32] = L"";
     if (!app.findQuery.empty()) {
-        if (app.findCount == 0) wcscpy(count, L"0 / 0");
+        if (app.findCount == 0) wcscpy_s(count, ARRAYSIZE(count), L"0 / 0");
         else swprintf(count, 32, L"%d / %d", app.findIndex + 1, app.findCount);
     }
     app.rt->DrawText(count, (UINT32)wcslen(count), app.fmtStatusRight.get(),
@@ -447,6 +482,106 @@ D2D1_RECT_F captionCloseRect(const App& app) { return capButton(app, 2); }
 
 D2D1_RECT_F fontButtonRect(const App& app) {
     return headerToolRect(app, 2);
+}
+
+void toggleZoomPopup(App& app) {
+    if (dismissZoomPopup(app)) return;
+    translateDismissAll(app);
+    app.zoomPopup.open = true;
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+bool dismissZoomPopup(App& app) {
+    if (!app.zoomPopup.open) return false;
+    app.zoomPopup = {};
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+    return true;
+}
+
+bool zoomPopupMouseDown(App& app, float x, float y) {
+    if (!app.zoomPopup.open) return false;
+    const auto z = zoomLayout(app);
+    if (!inRect(z.card, x, y)) {
+        dismissZoomPopup(app);
+        return inRect(fontButtonRect(app), x, y);
+    }
+    const auto part = z.partAt(x, y);
+    if (zoomEnabled(app, part)) {
+        const int delta = part == ZoomPart::Decrease ? -App::zoomStep : App::zoomStep;
+        setZoom(app, part == ZoomPart::Reset ? 100 : app.zoom + delta);
+        zoomPopupSetCursor(app, x, y);
+    }
+    return true; // Also consume double-clicks on the percentage, padding and disabled buttons.
+}
+
+bool zoomPopupMouseMove(App& app, float x, float y) {
+    if (!app.zoomPopup.open) return false;
+    const auto z = zoomLayout(app);
+    const auto hover = z.partAt(x, y);
+    const bool inside = inRect(z.card, x, y);
+    bool changed = app.zoomPopup.hover != hover;
+    app.zoomPopup.hover = hover;
+    if (inside) {
+        changed |= app.hoverBtn >= 0 || app.hoverTab >= 0 || app.ncHover || app.hoverSash ||
+                   app.hoverHScrollBlock >= 0 || !app.hoverLink.empty();
+        app.hoverBtn = app.hoverTab = app.hoverCloseTab = app.hoverHScrollBlock = -1;
+        app.ncHover = 0;
+        app.hoverSash = false;
+        app.hoverLink.clear();
+    }
+    if (changed) InvalidateRect(app.hwnd, nullptr, FALSE);
+    return inside;
+}
+
+bool zoomPopupSetCursor(const App& app, float x, float y) {
+    if (!app.zoomPopup.open) return false;
+    const auto z = zoomLayout(app);
+    if (!inRect(z.card, x, y)) return false;
+    const bool enabled = zoomEnabled(app, z.partAt(x, y));
+    SetCursor(LoadCursorW(nullptr, (LPCWSTR)(enabled ? IDC_HAND : IDC_ARROW)));
+    return true;
+}
+
+void drawZoomPopup(App& app) {
+    if (!app.zoomPopup.open) return;
+    const auto z = zoomLayout(app);
+    const auto r = z.card;
+    const bool dark = app.themeDark;
+    auto* bg = dark ? app.brSurface.get() : app.brBg.get();
+    auto* border = dark ? app.brSurfaceStrong.get() : app.brBorder.get();
+    auto* hot = dark ? app.brSurfaceStrong.get() : app.brSurface.get();
+    auto* shadow = dark ? app.brShell.get() : app.brText.get();
+    const float opacity = shadow->GetOpacity();
+    shadow->SetOpacity(dark ? 0.55f : 0.06f);
+    app.rt->FillRoundedRectangle({rect(r.left - 1.f, r.top + 2.f, r.right + 1.f, r.bottom + 4.f),
+                                  13.f, 13.f}, shadow);
+    shadow->SetOpacity(opacity);
+    D2D1_ROUNDED_RECT card = {r, App::kCardRadius, App::kCardRadius};
+    app.rt->FillRoundedRectangle(card, bg);
+    app.rt->DrawRoundedRectangle(card, border, 1.f);
+
+    auto button = [&](ZoomPart part, D2D1_RECT_F bounds) {
+        if (!zoomEnabled(app, part)) return app.brFaint.get();
+        if (app.zoomPopup.hover == part)
+            app.rt->FillRoundedRectangle({bounds, 8.f, 8.f}, hot);
+        return app.brText.get();
+    };
+    auto step = [&](ZoomPart part, D2D1_RECT_F bounds) {
+        auto* fg = button(part, bounds);
+        const float cx = (bounds.left + bounds.right) * 0.5f;
+        const float cy = (bounds.top + bounds.bottom) * 0.5f;
+        app.rt->DrawLine({cx - 5.f, cy}, {cx + 5.f, cy}, fg, 1.5f);
+        if (part == ZoomPart::Increase)
+            app.rt->DrawLine({cx, cy - 5.f}, {cx, cy + 5.f}, fg, 1.5f);
+    };
+    step(ZoomPart::Decrease, z.decrease);
+    step(ZoomPart::Increase, z.increase);
+    wchar_t value[8];
+    swprintf(value, 8, L"%d%%", app.zoom);
+    app.rt->DrawText(value, (UINT32)wcslen(value), app.fmtIcon.get(), z.value, app.brText.get());
+    const float divider = (z.increase.right + z.reset.left) * 0.5f;
+    app.rt->FillRectangle(rect(divider, r.top + 15.f, divider + 1.f, r.bottom - 15.f), border);
+    app.rt->DrawText(L"重置", 2, app.fmtStatusMid.get(), z.reset, button(ZoomPart::Reset, z.reset));
 }
 
 D2D1_RECT_F findBarRect(const App& app) {

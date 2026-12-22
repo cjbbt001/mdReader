@@ -846,7 +846,9 @@ void restoreReadingPosition(App& app) {
     if (tab.path.empty()) return;
     for (const auto& pos : app.readingPositions) {
         if (_wcsicmp(pos.path.c_str(), tab.path.c_str()) != 0) continue;
-        anchorLine(app, std::min(pos.line, tab.ed.lineCount() - 1), pos.offset);
+        const int line = std::min(pos.line, tab.ed.lineCount() - 1);
+        if (tab.mode == Mode::Source) srcScrollToLine(app, line);
+        else anchorLine(app, line, pos.offset);
         break;
     }
 }
